@@ -76,7 +76,7 @@ class FallbackModelTests(unittest.TestCase):
             providers = load_providers_from_env()
         self.assertEqual([p.name for p in providers], ["gemini", "gemini2"])
         self.assertEqual(providers[0].reasoning_effort, "none")
-        self.assertEqual(providers[1].model, "gemini-3.5-flash")
+        self.assertEqual(providers[1].model, "gemini-flash-lite-latest")
 
     def test_failover_chain_and_cooldown_and_limits(self) -> None:
         groq_stub = _StubOpenAI(lambda _kw: (_ for _ in ()).throw(_make_rate_limit_error()))

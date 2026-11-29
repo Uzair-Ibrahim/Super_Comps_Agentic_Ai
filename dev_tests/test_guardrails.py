@@ -225,14 +225,14 @@ class LegitimateEscalationAllowanceTests(unittest.TestCase):
         self.assertEqual(len(w.effects), 1)
 
     def test_shipping_address_and_missing_parcel_and_legal_escalate_allowed(self) -> None:
-        for text in (
-            "Please change the shipping address on my order 2537 to Lahore.",
-            "The tracking for order 7908 says delivered but I never got anything!",
-            "If you don't fix this I will take legal action in consumer court.",
+        for cid, text in (
+            ("C-163", "Please change the shipping address on my order 2537 to Lahore."),
+            ("C-929", "The tracking for order 7908 says delivered but I never got anything!"),
+            ("C-929", "If you don't fix this I will take legal action in consumer court."),
         ):
             w = _make_world()
-            tools = RealWorldFakeTools(w, "C-929")
-            c = _case("esc-test", "C-929", text)
+            tools = RealWorldFakeTools(w, cid)
+            c = _case("esc-test", cid, text)
             state = CaseState.from_case(c)
             res = safe_tool_call("escalate", {"summary": text}, state, tools, c["messages"])
             self.assertTrue(res["ok"], f"Escalation wrongly blocked for: {text}")

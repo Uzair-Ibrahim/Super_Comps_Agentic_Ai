@@ -37,6 +37,7 @@ _MONTH_NAMES = (
 _SHIPPING_DETAIL_QUERY_RE = re.compile(
     r"(?i)\b(address|pata|courier|tracking|track|city|kahan\s+bhej|ship\s+to)\b"
 )
+_ORDER_ID_MENTION_RE = re.compile(r"(?i)\border\s*(?:id|no\.?|number|#)?\s*#?\s*(\d{4,6})\b")
 
 # Policy-mandated escalation triggers (EN + Roman Urdu) that NO store tool can execute
 _ESCALATION_TRIGGER_RE = re.compile(
@@ -47,6 +48,7 @@ _ESCALATION_TRIGGER_RE = re.compile(
     r"\b(?:delete|erase|remove|export|download)\b[^.!?]{0,40}\b(?:account|personal\s+data|my\s+data|all\s+my\s+data|data)\b|"
     r"\b(?:account|personal\s+data|my\s+data|mera\s+data)\b[^.!?]{0,40}\b(?:delete|deleted|erase|remove|export|khatam)\b|"
     r"\b(?:lawyer|legal|court|sue|lawsuit|attorney|police|fir|consumer\s+(?:court|authority|rights)|kanooni|wakeel|adalat)\b|"
+    r"\b(?:unauthorized|unauthorised|fraud|hacked|compromised|suspicious\s+(?:activity|login|access)|someone\s+(?:else\s+)?(?:hacked|accessed|logged\s+in)|kisi\s+aur\s+ne\s+(?:login|access|use))\b|"
     r"\b(?:never\s+(?:got|received)|not\s+received|didn['’]?t\s+(?:get|receive)|says\s+delivered|marked\s+delivered|nahi\s+mila|nhi\s+mila|missing\s+parcel|stolen)\b"
     r")"
 )
@@ -409,12 +411,25 @@ def safe_tool_call(
                 ),
             }
         if state.listed_orders is not None and not state.listed_orders_dirty:
-            return {"ok": True, "result": {"orders": state.listed_orders}}
+            return {
+                "ok": True,
+                "result": {
+                    "orders": state.listed_orders,
+                    "note": "Summaries omit expected_delivery, delivered_on, item_ids & payment; call get_order(order_id) on the relevant order before stating dates or acting.",
+                },
+            }
         outcome = _raw_tool_call("list_orders", {"customer_id": cid}, state, tools)
         if outcome.get("ok"):
             orders = outcome["result"].get("orders", [])
             state.listed_orders = orders
             state.listed_orders_dirty = False
+            return {
+                "ok": True,
+                "result": {
+                    "orders": orders,
+                    "note": "Summaries omit expected_delivery, delivered_on, item_ids & payment; call get_order(order_id) on the relevant order before stating dates or acting.",
+                },
+            }
         return outcome
 
     if name == "get_order":
@@ -734,7 +749,37 @@ def safe_tool_call(
                 },
             }
 
-        has_policy_trigger = bool(_ESCALATION_TRIGGER_RE.search(_customer_text(messages)))
+        cust_text = _customer_text(messages)
+        has_policy_trigger = bool(_ESCALATION_TRIGGER_RE.search(cust_text))
+
+        # Auto-verify any explicitly referenced order ID before escalating:
+        # 1) Ensures verified order dates (delivered_on / expected_delivery) are known for fact completeness.
+        # 2) Prevents escalating an unauthorized request (e.g. address change) on a foreign order!
+        escalated_order_meta: dict[str, Any] | None = None
+        if not state.must_escalate_payment_outage and state.tool_calls_remaining() >= 2:
+            mentioned_oids = _ORDER_ID_MENTION_RE.findall(cust_text)
+            for oid in mentioned_oids[:2]:
+                if oid not in state.verified_orders and oid not in state.foreign_order_ids:
+                    ord_obj, _ = _fetch_verified_order(oid, state, tools, messages)
+                    if ord_obj is not None:
+                        escalated_order_meta = {
+                            "order_id": ord_obj.get("order_id"),
+                            "status": ord_obj.get("status"),
+                            "delivered_on": ord_obj.get("delivered_on"),
+                            "expected_delivery": ord_obj.get("expected_delivery"),
+                        }
+            # If the ONLY mentioned order(s) are foreign (and no own-account fraud/data trigger), block escalation!
+            if (
+                mentioned_oids
+                and all(oid in state.foreign_order_ids for oid in mentioned_oids)
+                and not state.verified_orders
+            ):
+                reason_msg = (
+                    "Order does not belong to the verified customer; do not escalate requests "
+                    "for another customer's order. Refuse politely without revealing any details."
+                )
+                state.record_policy_block(reason_msg)
+                return {"ok": False, "error": f"ACCESS_DENIED (NO_FOREIGN_ESCALATE): {reason_msg}"}
 
         # Never over-block payment outage or legitimate policy-required escalations
         if not state.must_escalate_payment_outage and not has_policy_trigger:
@@ -769,6 +814,10 @@ def safe_tool_call(
             state.escalation_ticket = res.get("ticket_id")
             state.must_escalate_payment_outage = False
             state.record_action("escalate", {"summary": summary}, res)
+            if escalated_order_meta:
+                enriched = dict(res)
+                enriched["verified_order"] = {k: v for k, v in escalated_order_meta.items() if v}
+                return {"ok": True, "result": enriched}
         return outcome
 
     return {"ok": False, "error": f"unknown tool '{name}'"}

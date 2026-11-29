@@ -10,13 +10,13 @@ Wraps the real agent.model.Model so all competition constraints remain identical
 Default priority chain (using your 3 keys in .env):
   1. groq    -> https://api.groq.com/openai/v1 (qwen/qwen3.8-27b, reasoning_effort=none)
   2. gemini  -> https://generativelanguage.googleapis.com/v1beta/openai/ (gemini-3.1-flash-lite, none)
-  3. groq2   -> https://api.groq.com/openai/v1 (openai/gpt-oss-120b — separate TPM bucket)
-  4. gemini2 -> https://generativelanguage.googleapis.com/v1beta/openai/ (gemini-3.5-flash, minimal)
-  5. github  -> https://models.github.ai/inference (openai/gpt-4o-mini)
+  3. gemini2 -> https://generativelanguage.googleapis.com/v1beta/openai/ (gemini-flash-lite-latest, none)
+  4. github  -> https://models.github.ai/inference (openai/gpt-4o-mini)
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import time
@@ -31,8 +31,8 @@ from agent.model import Model
 
 DEFAULT_COOLDOWN_SECONDS = 60.0
 PERSISTENT_COOLDOWN_SECONDS = 600.0
-MAX_ALL_COOLDOWN_SLEEP_SECONDS = 25.0
-DEFAULT_REQUEST_TIMEOUT = 25.0
+MAX_ALL_COOLDOWN_SLEEP_SECONDS = 12.0
+DEFAULT_REQUEST_TIMEOUT = 10.0
 
 _PLACEHOLDER_PREFIXES = ("PASTE_", "YOUR_", "REPLACE_")
 
@@ -124,22 +124,21 @@ def load_providers_from_env(only: list[str] | None = None) -> list[ProviderSpec]
     wanted = (
         [p.strip().lower() for p in only]
         if only
-        else ["groq", "gemini", "groq2", "gemini2", "github"]
+        else ["groq", "gemini", "gemini2", "github"]
     )
 
     groq_key = os.environ.get("GROQ_API_KEY") or os.environ.get("MODEL_KEY") or ""
     groq_url = os.environ.get("GROQ_URL") or os.environ.get("MODEL_URL") or "https://api.groq.com/openai/v1"
     groq_model = os.environ.get("GROQ_MODEL") or os.environ.get("MODEL_NAME") or "qwen/qwen3.8-27b"
     groq_extra = _parse_json_env("GROQ_EXTRA_BODY") or _parse_json_env("MODEL_EXTRA_BODY")
-    groq2_model = os.environ.get("GROQ_SECONDARY_MODEL") or "openai/gpt-oss-120b"
 
     gemini_key = os.environ.get("GEMINI_API_KEY") or ""
     gemini_url = os.environ.get("GEMINI_URL") or "https://generativelanguage.googleapis.com/v1beta/openai/"
     gemini_model = os.environ.get("GEMINI_MODEL") or "gemini-3.1-flash-lite"
     gemini_effort = os.environ.get("GEMINI_REASONING_EFFORT", "none").strip() or None
     gemini_extra = _parse_json_env("GEMINI_EXTRA_BODY")
-    gemini2_model = os.environ.get("GEMINI_SECONDARY_MODEL") or "gemini-3.5-flash"
-    gemini2_effort = os.environ.get("GEMINI_SECONDARY_REASONING_EFFORT", "minimal").strip() or None
+    gemini2_model = os.environ.get("GEMINI_SECONDARY_MODEL") or "gemini-flash-lite-latest"
+    gemini2_effort = os.environ.get("GEMINI_SECONDARY_REASONING_EFFORT", "none").strip() or None
 
     github_key = os.environ.get("GITHUB_TOKEN") or ""
     github_url = os.environ.get("GITHUB_MODELS_URL") or "https://models.github.ai/inference"
@@ -153,12 +152,6 @@ def load_providers_from_env(only: list[str] | None = None) -> list[ProviderSpec]
             key=groq_key.strip(),
             model=groq_model.strip(),
             extra_body=groq_extra,
-        ),
-        "groq2": ProviderSpec(
-            name="groq2",
-            url=groq_url.strip(),
-            key=groq_key.strip(),
-            model=groq2_model.strip(),
         ),
         "gemini": ProviderSpec(
             name="gemini",
@@ -277,9 +270,29 @@ class FallbackOpenAIClient:
             time.sleep(wait_s)
         return sorted(pool, key=lambda p: p.cooldown_until)
 
+    def _prepare_messages_for_provider(
+        self, provider: ProviderSpec, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        if not provider.name.startswith("gemini"):
+            return messages
+        # Gemini 3.x OpenAI-compat requires thought_signature on replayed tool_calls
+        patched = copy.deepcopy(messages)
+        for msg in patched:
+            if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                if msg.get("content") == "":
+                    msg["content"] = None
+                for tc in msg["tool_calls"]:
+                    if isinstance(tc, dict) and "extra_content" not in tc:
+                        tc["extra_content"] = {
+                            "google": {"thought_signature": "skip_thought_signature_validator"}
+                        }
+        return patched
+
     def _call_provider(self, provider: ProviderSpec, body: dict[str, Any]) -> Any:
         req = dict(body)
         req["model"] = provider.model
+        if "messages" in req:
+            req["messages"] = self._prepare_messages_for_provider(provider, req["messages"])
         req.pop("extra_body", None)
         req.pop("reasoning_effort", None)
         if provider.reasoning_effort:
