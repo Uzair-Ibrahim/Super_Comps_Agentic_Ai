@@ -1,6 +1,13 @@
 .env
+.env.*
+!.env.example
 .venv/
+venv/
 __pycache__/
 *.pyc
+*.pyo
+*.log
+*.tmp
+.pytest_cache/
 runs/
 Notes.txt
