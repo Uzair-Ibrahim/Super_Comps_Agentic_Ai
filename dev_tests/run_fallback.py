@@ -1,24 +1,23 @@
-"""Local practice runner with automatic 3-provider failover (Groq -> Gemini -> GitHub Models).
+"""Local practice runner with automatic multi-bucket failover, gentle pacing, and --resume.
 
 Strictly outside agent/. Leaves run_local.py and agent/* completely untouched.
-Usage matches run_local.py:
-
-    python dev_tests/run_fallback.py                          all practice cases
-    python dev_tests/run_fallback.py --sample 5 --trace       5-case smoke test
-    python dev_tests/run_fallback.py --category returns --trace
-    python dev_tests/run_fallback.py --cases p-order-01,p-privacy-03 --trace
-    python dev_tests/run_fallback.py --providers groq,gemini  restrict provider chain
+Usage:
+    python dev_tests/run_fallback.py                          all 39 practice cases
+    python dev_tests/run_fallback.py --resume --trace         resume unfinished/failed cases
+    python dev_tests/run_fallback.py --pace 1.5 --trace       gentle pacing (default 1.5s)
     python dev_tests/run_fallback.py --oracle                 reference solutions (no key)
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import threading
 import time
 import webbrowser
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -38,9 +37,29 @@ from agent.model import (  # noqa: E402
     load_dotenv,
 )
 from agent.tools import Tools  # noqa: E402
-from dev_tests.fallback_model import build_fallback_model  # noqa: E402
+from dev_tests.fallback_model import DEFAULT_PACE_SECONDS, build_fallback_model  # noqa: E402
 from storegame.app import create_app  # noqa: E402
 from storegame.runs import CaseSet, Limits  # noqa: E402
+
+DEFAULT_PUBLIC_CHECKPOINT = ROOT / "runs" / "public_checkpoint.jsonl"
+
+
+def _load_ckpt(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.exists():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            rec = json.loads(line)
+            out[rec["case_id"]] = rec
+    return out
+
+
+def _save_ckpt(path: Path, records: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
 def main() -> None:
@@ -61,7 +80,12 @@ def main() -> None:
     ap.add_argument("--oracle", action="store_true",
                     help="replay the reference solutions instead of your agent (no model key)")
     ap.add_argument("--providers", default="",
-                    help="comma-separated provider order subset (default: groq,gemini,github)")
+                    help="comma-separated provider order subset")
+    ap.add_argument("--pace", type=float, default=DEFAULT_PACE_SECONDS,
+                    help="minimum seconds between API calls (default 1.5)")
+    ap.add_argument("--resume", action="store_true",
+                    help="skip already-passed cases in runs/public_checkpoint.jsonl")
+    ap.add_argument("--checkpoint", default=str(DEFAULT_PUBLIC_CHECKPOINT))
     ap.add_argument("--trace", nargs="?", const="failed", choices=("failed", "all"),
                     help="after the run, print what happened in each failed case (or 'all')")
     ap.add_argument("--show-log", metavar="RUN",
@@ -88,6 +112,21 @@ def main() -> None:
         run_local.list_cases(case_set)
         return
     ids = run_local.select_cases(case_set, args)
+    all_selected_ids = ids if ids is not None else [c["id"] for c in case_set.cases]
+
+    ckpt_path = Path(args.checkpoint)
+    cached_passed: dict[str, dict[str, Any]] = {}
+    if args.resume and not args.oracle:
+        for cid, rec in _load_ckpt(ckpt_path).items():
+            if rec.get("outcome") == "passed" and cid in all_selected_ids:
+                cached_passed[cid] = rec
+    elif not args.oracle and ids is None and ckpt_path.exists():
+        ckpt_path.unlink()
+
+    run_ids = [cid for cid in all_selected_ids if cid not in cached_passed]
+    if not run_ids and cached_passed:
+        print(f"All {len(cached_passed)} selected cases already passed in {ckpt_path}.")
+        return
 
     fallback_client = None
     if args.oracle:
@@ -100,6 +139,7 @@ def main() -> None:
         try:
             model, fallback_client = build_fallback_model(
                 only_providers=only,
+                pace_seconds=args.pace,
                 log=lambda line: print(line, flush=True),
             )
         except (RuntimeError, ValueError) as exc:
@@ -122,7 +162,8 @@ def main() -> None:
     base = f"http://127.0.0.1:{port}"
 
     created = httpx.post(
-        f"{base}/runs", json={"case_set": case_set.name, "case_ids": ids}
+        f"{base}/runs",
+        json={"case_set": case_set.name, "case_ids": run_ids if (ids is not None or cached_passed) else None},
     ).json()
     if "run_id" not in created:
         sys.exit(created.get("error", created))
@@ -133,7 +174,11 @@ def main() -> None:
         time.sleep(2)
 
     tools = Tools(base, created["run_token"])
-    print(f"playing {created['cases']} case(s) from {case_set.name} with {model.name}\n")
+    print(
+        f"playing {created['cases']} case(s) from {case_set.name} "
+        f"(resumed={len(cached_passed)}, pace={args.pace}s) with {model.name}\n",
+        flush=True,
+    )
 
     def log(line: str) -> None:
         if not args.quiet or "crashed" in line or "rejected" in line or "[fallback]" in line:
@@ -153,18 +198,24 @@ def main() -> None:
         if e["type"] == "tool_called":
             tool_counts[e["case_id"]] = tool_counts.get(e["case_id"], 0) + 1
 
+    new_records: list[dict[str, Any]] = []
     print()
     for r in run.get("results", []):
         colour = run_local.COLOURS.get(r["outcome"], run_local.DIM)
         net = r["earned"] - r["penalty"]
         usage = model.per_case.get(r["case_id"], {})
-        calls = f"{usage.get('calls', 0):>2}m {tool_counts.get(r['case_id'], 0):>2}t"
+        tc = tool_counts.get(r["case_id"], 0)
+        calls = f"{usage.get('calls', 0):>2}m {tc:>2}t"
         prov = fallback_client.case_provider_label(r["case_id"]) if fallback_client else "oracle"
         print(
             f"{colour}{r['outcome']:11s}{run_local.RESET} {net:+5.1f}/{r['points']:<2} "
-            f"{r['case_id']:20s} {calls}  [{prov:13s}]  ${usage.get('cost_usd', 0):.5f}  "
+            f"{r['case_id']:20s} {calls}  [{prov:15s}]  ${usage.get('cost_usd', 0):.5f}  "
             f"{r.get('reason', '')}"
         )
+        if not args.oracle:
+            new_records.append({**r, "tool_calls": tc, "usage": usage, "provider": prov})
+    if new_records:
+        _save_ckpt(ckpt_path, new_records)
 
     s = run.get("summary")
     if not s:
@@ -193,10 +244,13 @@ def main() -> None:
         if fallback_client:
             ps = fallback_client.summary()
             parts = [
-                f"{name}={info['calls']} calls ({info['failures']} err)"
+                f"{name}={info['calls']} calls ({info['failures']} err{', EXHAUSTED' if info['exhausted'] else ''})"
                 for name, info in ps["providers"].items()
             ]
-            print(f"providers: {', '.join(parts)} | failovers: {ps['failovers']}")
+            print(
+                f"providers: {', '.join(parts)} | failovers: {ps['failovers']} "
+                f"| max_out_tok/call: {ps['max_output_tokens_per_call']} | total_tool_calls: {sum(tool_counts.values())}"
+            )
     print(
         f"limits per customer: {MAX_CALLS_PER_CASE} model calls (m), 15 tool calls (t), "
         "150 output tokens per model call"

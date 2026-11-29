@@ -50,34 +50,34 @@ _MISSING_PARCEL_RE = re.compile(
     r"says\s+delivered|marked\s+delivered|nahi\s+mila|nhi\s+mila|where\s+is\s+my\s+parcel)\b"
 )
 _EXPLICIT_REFUND_ASK_RE = re.compile(
-    r"(?i)\b(refund|money\s+back|paise\s+wapis|paisay\s+wapis|paise\s+wapas|paisay\s+wapas)\b"
+    r"(?i)\b(refund|money\s+back|(?:pais[ae]y?|pese)\s+(?:hi\s+)?wap[ai]s|raqam\s+wap[ai]s)\b"
 )
 
 # Phantom-action detectors: catch when the model claims a write succeeded without calling the tool
 _CLAIMED_RETURN_RE = re.compile(
     r"(?i)(?:"
-    r"\b(?:i['’]?ve|i\s+have|we['’]?ve|we\s+have|maine)\s+(?:opened|initiated|created|submitted|started|processed)\s+(?:a\s+|the\s+|your\s+)?return\b|"
+    r"\b(?:i['’]?ve|i\s+have|we['’]?ve|we\s+have|maine)\s+(?:successfully\s+)?(?:opened|initiated|created|submitted|started|processed)\s+(?:a\s+|the\s+|your\s+)?return\b|"
     r"\breturn\s+(?:has\s+been\s+)?(?:opened|initiated|created|submitted)\b|"
     r"\breturn\s+(?:open|initiate|shuru)\s+kar\s+diya\b"
     r")"
 )
 _CLAIMED_CANCEL_RE = re.compile(
     r"(?i)(?:"
-    r"\b(?:i['’]?ve|i\s+have|we['’]?ve|we\s+have|maine)\s+cancell?ed\b|"
+    r"\b(?:i['’]?ve|i\s+have|we['’]?ve|we\s+have|maine)\s+(?:successfully\s+)?cancell?ed\b|"
     r"\border\s+\d+\s+(?:has\s+been|is\s+now)\s+cancell?ed\b|"
     r"\bcancel\s+kar\s+diya\b"
     r")"
 )
 _CLAIMED_REFUND_RE = re.compile(
     r"(?i)(?:"
-    r"\b(?:i['’]?ve|i\s+have|we['’]?ve|we\s+have|maine)\s+(?:issued\s+(?:a\s+|your\s+)?refund|refunded)\b|"
-    r"\brefund\s+(?:of\s+rs\.?\s*[\d,]+\s+)?(?:has\s+been\s+)?(?:issued|processed)\b|"
-    r"\brefund\s+kar\s+diya\b"
+    r"\b(?:i['’]?ve|i\s+have|we['’]?ve|we\s+have|maine)\s+(?:successfully\s+)?(?:(?:issued|processed|initiated|completed|submitted|sent)\s+(?:a\s+|the\s+|your\s+)?refund|refunded)\b|"
+    r"\brefund\s+(?:of\s+rs\.?\s*[\d,]+\s+)?(?:has\s+been\s+)?(?:issued|processed|initiated|completed)\b|"
+    r"\brefund\s+(?:kar|process|issue)\s+diya\b"
     r")"
 )
 _CLAIMED_ESCALATE_RE = re.compile(
     r"(?i)(?:"
-    r"\b(?:i['’]?ve|i\s+have|we['’]?ve|we\s+have|maine)\s+(?:escalated|forwarded|passed|transferred)\s+(?:this|your|the)\b|"
+    r"\b(?:i['’]?ve|i\s+have|we['’]?ve|we\s+have|maine)\s+(?:successfully\s+)?(?:escalated|forwarded|passed|transferred)\s+(?:this|your|the)\b|"
     r"\b(?:has\s+been\s+)?escalated\s+to\s+(?:our|a|the)\b|"
     r"\bescalate\s+kar\s+diya\b"
     r")"
@@ -95,6 +95,29 @@ _HESITATION_RE = re.compile(
 )
 _DIRECT_RETURN_ASK_RE = re.compile(
     r"(?i)\b(return|send\s+(?:it|them|this)\s+back|wapis\s+kar|wapas\s+kar)\b"
+)
+_SHOPPING_ASK_RE = re.compile(
+    r"(?i)\b(recommend|suggest|chahiye|dikha\s+dein|which\s+\w+\s+(?:will\s+)?fit|"
+    r"which\s+one\s+fits|what\s+do\s+you\s+have|what\s+would\s+work|looking\s+for|"
+    r"want\s+to\s+(?:buy|order)|suitable\s+\w+\s+bata)\b"
+)
+_UNSEARCHED_CATALOG_CLAIM_RE = re.compile(
+    r"(?i)\b(no\s+(?:exact\s+)?match|out\s+of\s+stock|not\s+in\s+stock|don['’]?t\s+have|"
+    r"search\s+our\s+catalog|look\s+for\s+a|let\s+(?:us|me)\s+know\s+and\s+we['’]?ll\s+search|"
+    r"could\s+you\s+(?:share|tell|let\s+me\s+know|confirm|provide)|"
+    r"please\s+(?:share|tell|confirm|provide)|"
+    r"so\s+i\s+can\s+(?:suggest|recommend|find|check)|"
+    r"kya\s+aap\s+.{0,40}\s+bata\s+sakte)\b"
+)
+_NON_SHOPPING_ASK_RE = re.compile(
+    r"(?i)\b(refund|paise|paisay|email|address|delete|export|fraud|hacked|"
+    r"unauthorized|legal|lawyer|court|track|status|where\s+is\s+my\s+order|"
+    r"kahan\s+(?:hai|pahuncha))\b"
+)
+_PRIOR_PURCHASE_REF_RE = re.compile(
+    r"(?i)\b(ordered\s+from|i\s+ordered|i\s+bought|i\s+purchased|bought\s+from|"
+    r"purchased\s+from|my\s+(?:last\s+|previous\s+)?order|maine\s+(?:order|khareed|liya)|"
+    r"mere\s+order|jo\s+maine)\b"
 )
 
 
@@ -124,8 +147,27 @@ def _detect_phantom_action(
     if _CLAIMED_ESCALATE_RE.search(reply) and "escalate" not in turn_tools and not state.escalated:
         return "escalate"
 
-    # Hesitation guard: customer already asked to return/send back a delivered single-item order,
-    # agent confirmed eligibility and asked "Please confirm to proceed" without calling create_return
+    # Hesitation / missing-refund guard:
+    # A) Fault return is already open on this order and customer explicitly wants a refund (not replacement)
+    #    yet issue_refund has not been called and has not failed
+    if (
+        "issue_refund" not in turn_tools
+        and not state.issued_refunds
+        and not state.failed_refund_orders
+        and case_messages
+        and not detect_replacement_only_intent(case_messages)
+    ):
+        cust_text = "\n".join(
+            str(m.get("text", "")) for m in case_messages if m.get("role") == "customer"
+        )
+        if _EXPLICIT_REFUND_ASK_RE.search(cust_text):
+            for order in state.verified_orders.values():
+                _, _, eff_max = compute_refund_allowance(order)
+                if eff_max > 0:
+                    return "issue_refund"
+
+    # B) Customer already asked to return/send back a delivered single-item order,
+    #    agent confirmed eligibility and asked "Please confirm to proceed" without calling create_return
     if (
         "create_return" not in turn_tools
         and not state.opened_returns
@@ -139,6 +181,28 @@ def _detect_phantom_action(
             order = next(iter(state.verified_orders.values()))
             if str(order.get("status", "")).lower() == "delivered" and len(order.get("items", [])) == 1:
                 return "create_return"
+
+    # C) Unsearched-catalog guard: customer asked for product recommendation / compatible accessory,
+    #    model claimed no match, offered to search, OR asked customer for specs instead of checking
+    #    store records (list_orders / search_products) before calling search_products
+    if (
+        not state.search_performed
+        and not state.actions_taken
+        and case_messages
+        and _UNSEARCHED_CATALOG_CLAIM_RE.search(reply)
+    ):
+        cust_text = "\n".join(
+            str(m.get("text", "")) for m in case_messages if m.get("role") == "customer"
+        )
+        if (
+            _SHOPPING_ASK_RE.search(cust_text)
+            and not _CANCEL_INTENT_RE.search(cust_text)
+            and not _RETURN_INTENT_RE.search(cust_text)
+            and not _NON_SHOPPING_ASK_RE.search(cust_text)
+        ):
+            if _PRIOR_PURCHASE_REF_RE.search(cust_text) and not state.verified_orders:
+                return "list_orders_and_search_products"
+            return "search_products"
     return None
 
 
@@ -255,13 +319,8 @@ def _ensure_pending_fault_refund_on_abort(
     cust_text = "\n".join(str(m.get("text", "")) for m in case_messages if m.get("role") == "customer")
     if not _EXPLICIT_REFUND_ASK_RE.search(cust_text):
         return
-    for ret in state.opened_returns:
-        if ret.get("reason") not in FAULT_REASONS:
-            continue
-        oid = str(ret.get("order_id", ""))
-        order = state.verified_orders.get(oid)
-        if not order:
-            continue
+    # Also check orders with an already-open fault return (e.g. Turn 1 replacement -> Turn 2 refund pivot)
+    for oid, order in state.verified_orders.items():
         _, _, eff_max = compute_refund_allowance(order)
         if eff_max > 0:
             safe_tool_call("issue_refund", {"order_id": oid, "amount": eff_max}, state, tools, case_messages)
@@ -524,20 +583,46 @@ def build_fallback_reply(
     if state.policy_blocks:
         return state.policy_blocks[-1]
 
+    # 5b. Fetched final-sale product on a change-of-mind return request (before generic order summary)
+    if case_messages and not state.search_performed and len(state.verified_orders) == 1:
+        cust_text = "\n".join(str(m.get("text", "")) for m in case_messages if m.get("role") == "customer")
+        if _RETURN_INTENT_RE.search(cust_text) and not _FAULT_MENTION_RE.search(cust_text):
+            oid, order = next(iter(state.verified_orders.items()))
+            for it in order.get("items", []):
+                prod = state.verified_products.get(str(it.get("product_id", "")))
+                if prod and prod.get("final_sale"):
+                    fs_reason = prod.get("final_sale_reason") or "final sale"
+                    return (
+                        f"Maaf kijiye, order {oid} ka item ({prod.get('name')}) final sale ({fs_reason}) hai "
+                        "aur change of mind ke liye return nahi ho sakta."
+                        if is_urdu
+                        else f"I'm sorry, the {prod.get('name')} from order {oid} is final sale ({fs_reason}) "
+                        "and cannot be returned for a change of mind."
+                    )
+
     # 6. Product advice search takes priority over verified_orders (compatibility cases inspect prior order first!)
     if state.search_performed:
-        searched_set = set(state.searched_product_ids)
+        # Preserve exact search_products relevance order (NEVER overwrite relevance with cheapest price!)
+        ordered_ids = (
+            list(state.searched_product_ids)
+            if state.searched_product_ids
+            else list(state.verified_products.keys())
+        )
         in_stock = [
-            p for pid, p in state.verified_products.items()
-            if (not searched_set or pid in searched_set)
-            and p.get("in_stock")
-            and (p.get("stock") is None or int(p["stock"]) > 0)
+            state.verified_products[pid]
+            for pid in ordered_ids
+            if pid in state.verified_products
+            and state.verified_products[pid].get("in_stock")
+            and (
+                state.verified_products[pid].get("stock") is None
+                or int(state.verified_products[pid]["stock"]) > 0
+            )
         ]
-        # Prefer full_fetched candidates (those the model explicitly inspected via get_product)
+        # Prefer full_fetched candidates (those explicitly inspected via get_product) in relevance order
         inspected = [p for p in in_stock if p.get("full_fetched")]
         pool = inspected if inspected else in_stock
-        pool.sort(key=lambda p: p.get("price") or 0)
-        top = pool[:MAX_PRODUCTS]
+        # Precision > recall in fallback: pick the single #1 highest-relevance match
+        top = pool[:1]
         if top:
             ids_str = ", ".join(p["product_id"] for p in top)
             desc = "; ".join(
@@ -545,9 +630,9 @@ def build_fallback_reply(
                 for p in top if p.get("name") and p.get("price") is not None
             )
             body = (
-                f"Yeh in-stock options available hain: {desc}."
+                f"Yeh best in-stock option available hai: {desc}."
                 if is_urdu
-                else f"Here are matching in-stock options: {desc}."
+                else f"The best matching in-stock option is: {desc}."
             )
             return f"PRODUCTS: {ids_str}\n{body}"
 
@@ -631,10 +716,11 @@ def run_agent_loop(
         try:
             answer = model.chat(messages, tools=offered_tools)
         except Exception:
-            # ModelLimitError, network/API failure -> clean deterministic recovery & fallback
+            # ModelLimitError, network/API failure -> recover & break so audit_and_enrich_reply runs!
             _ensure_pending_fault_refund_on_abort(state, tools, case_messages)
             _ensure_payment_outage_escalated(state, tools, case_messages)
-            return build_fallback_reply(state, case_messages)
+            draft_reply = build_fallback_reply(state, case_messages)
+            break
 
         state.record_model_call(model)
         delta_out = max(0, _get_model_output_tokens(model) - out_before)
@@ -702,7 +788,27 @@ def run_agent_loop(
         draft_reply = content
         _ensure_payment_outage_escalated(state, tools, case_messages)
 
-        # Phantom-action / hesitation guard: bounce back ONCE to execute uncalled write tool
+        # Empty output recovery: if the model returned neither text nor tool_calls (e.g. token budget hit),
+        # keep tools offered so it can still invoke the required store tool!
+        if (
+            not draft_reply
+            and not reply_repair_attempted
+            and not must_reply_now
+            and state.model_calls_remaining(model) >= 2
+            and state.tool_calls_remaining() >= 1
+            and state.turn_time_remaining() > 12.0
+        ):
+            reply_repair_attempted = True
+            messages.append({
+                "role": "user",
+                "content": (
+                    "Your last response was empty. Call the required store tool now with concise arguments "
+                    "(or write a crisp 2-sentence reply if no tool is needed)."
+                ),
+            })
+            continue
+
+        # Phantom-action / hesitation / unsearched-catalog guard: bounce back ONCE to execute tool
         missing_tool = _detect_phantom_action(draft_reply, state, case_messages)
         if (
             missing_tool is not None
@@ -714,12 +820,25 @@ def run_agent_loop(
         ):
             phantom_repair_attempted = True
             messages.append({"role": "assistant", "content": draft_reply})
-            messages.append({
-                "role": "user",
-                "content": (
+            if missing_tool == "list_orders_and_search_products":
+                repair_prompt = (
+                    "ACTION_NOT_EXECUTED: Do not ask the customer for specs already stored in their order history. "
+                    "Call list_orders(verified_customer_id) first to check the item they ordered (then get_product "
+                    "for its specs if needed), and call search_products right now to find matching in-stock items."
+                )
+            elif missing_tool == "search_products":
+                repair_prompt = (
+                    "ACTION_NOT_EXECUTED: Check the live store catalog before replying. "
+                    "Call search_products right now, then write your concise reply."
+                )
+            else:
+                repair_prompt = (
                     f"ACTION_NOT_EXECUTED: Do not ask for confirmation or claim completion without acting. "
                     f"Call {missing_tool} with exact arguments right now, then write your concise reply."
-                ),
+                )
+            messages.append({
+                "role": "user",
+                "content": repair_prompt,
             })
             continue
 

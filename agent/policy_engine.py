@@ -22,12 +22,12 @@ _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _REPLACEMENT_ONLY_RE = re.compile(
     r"(?i)"
     r"\b("
-    r"replacement|replace\s+(?:it|this|the|my|kar\w*)|"
+    r"replacement|replace\s+(?:it|this|the|my|kar\w*|kr\w*)|"
     r"new\s+one\s+instead|another\s+one\s+instead|exchange\s+(?:it|this|for)|"
     r"send\s+(?:a\s+|me\s+a\s+)?(?:new|replacement|correct|right)\s+(?:one|unit|item|piece)|"
     r"don['’]?t\s+want\s+(?:a\s+)?refund|do\s+not\s+want\s+(?:a\s+)?refund|"
     r"no\s+refund|not\s+(?:a\s+|for\s+a\s+)?refund|instead\s+of\s+(?:a\s+)?refund|"
-    r"refund\s+nahi(?:\s+chahiye)?|paise\s+(?:wapis\s+)?nahi(?:\s+chahiye)?|"
+    r"refund\s+nahi(?:\s+chahiye)?|(?:pais[ae]y?|pese)\s+(?:wap[ai]s\s+)?nahi(?:\s+chahiye)?|"
     r"sahi\s+wala\s+bhej\w*|naya\s+(?:wala\s+)?bhej\w*|doosra\s+(?:wala\s+)?bhej\w*|"
     r"badal\s+d(?:ein|o|en)|tabdeel\s+kar\w*"
     r")\b"
@@ -36,12 +36,12 @@ _REPLACEMENT_ONLY_RE = re.compile(
 _NEGATED_REFUND_RE = re.compile(
     r"(?i)\b(?:no\s+refund|not\s+(?:a\s+)?refund|don['’]?t\s+(?:want|need)\s+(?:a\s+)?refund|"
     r"do\s+not\s+(?:want|need)\s+(?:a\s+)?refund|instead\s+of\s+(?:a\s+)?refund|"
-    r"refund\s+nahi|paise\s+(?:wapis\s+)?nahi)\b"
+    r"refund\s+nahi|(?:pais[ae]y?|pese)\s+(?:wap[ai]s\s+)?nahi)\b"
 )
 
 _POSITIVE_REFUND_RE = re.compile(
     r"(?i)\b("
-    r"refund|money\s+back|paise\s+wapis|paisay\s+wapis|raqam\s+wapis"
+    r"refund|money\s+back|(?:pais[ae]y?|pese)\s+(?:hi\s+)?wap[ai]s|raqam\s+wap[ai]s"
     r")\b"
 )
 
@@ -49,7 +49,8 @@ _REFUND_OVERRIDE_RE = re.compile(
     r"(?i)\b("
     r"refund\s+instead|money\s+back\s+instead|just\s+(?:give\s+me\s+a\s+)?refund|"
     r"want\s+(?:a\s+)?refund\s+instead|prefer\s+(?:a\s+)?refund|"
-    r"ab\s+refund|balkay?\s+refund|paise\s+(?:hi\s+)?wapis|refund\s+hi"
+    r"ab\s+refund|balkay?\s+refund|(?:ab\s+)?(?:pais[ae]y?|pese)\s+(?:hi\s+)?wap[ai]s|"
+    r"refund\s+hi|chhod\w*\s+replacement|replacement\s+(?:nahi|chhod\w*|cancel)"
     r")\b"
 )
 

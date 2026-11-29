@@ -38,6 +38,7 @@ _SHIPPING_DETAIL_QUERY_RE = re.compile(
     r"(?i)\b(address|pata|courier|tracking|track|city|kahan\s+bhej|ship\s+to)\b"
 )
 _ORDER_ID_MENTION_RE = re.compile(r"(?i)\border\s*(?:id|no\.?|number|#)?\s*#?\s*(\d{4,6})\b")
+_BUDGET_SIGNAL_RE = re.compile(r"(?i)(\d|\bhazar\b|\blakh\b|\bthousand\b|\bbudget\b|\brs\.?\b|\bpkr\b)")
 
 # Policy-mandated escalation triggers (EN + Roman Urdu) that NO store tool can execute
 _ESCALATION_TRIGGER_RE = re.compile(
@@ -461,10 +462,12 @@ def safe_tool_call(
             return {"ok": False, "error": "missing required argument 'query'"}
         clean: dict[str, Any] = {"query": query}
         if args.get("max_price") is not None and str(args["max_price"]).strip() != "":
-            try:
-                clean["max_price"] = float(str(args["max_price"]).replace(",", ""))
-            except ValueError:
-                return {"ok": False, "error": "'max_price' must be a number"}
+            # Only pass max_price if the customer actually mentioned a budget or number
+            if not messages or _BUDGET_SIGNAL_RE.search(_customer_text(messages)):
+                try:
+                    clean["max_price"] = float(str(args["max_price"]).replace(",", ""))
+                except ValueError:
+                    return {"ok": False, "error": "'max_price' must be a number"}
         cat = args.get("category")
         if cat is not None and str(cat).strip():
             clean["category"] = str(cat).strip()
