@@ -114,6 +114,10 @@ def _result_from_record(rec: dict[str, Any]) -> CaseResult:
 
 
 def main() -> None:
+    # Windows consoles default to cp1252; never crash a trace on unicode punctuation
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--cases", default="", help="comma-separated synthetic case IDs")
     ap.add_argument("--category", default="", help="comma-separated categories")

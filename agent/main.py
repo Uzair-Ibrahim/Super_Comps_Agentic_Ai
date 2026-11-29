@@ -28,9 +28,13 @@ def run(case: dict[str, Any], tools: Any, model: Any) -> dict[str, Any]:
         state = get_or_create_state(_ACTIVE_STATE, case)
         _ACTIVE_STATE = state
         raw_reply = run_agent_loop(case, state, tools, model)
-        return validate_output(raw_reply, state, messages)
+        out = validate_output(raw_reply, state, messages)
     except Exception:
         # Top-level exception firewall: NEVER crash the container or return 0 from an exception
         fallback_state = state if state is not None else CaseState.from_case(case)
         fallback_text = build_fallback_reply(fallback_state, messages)
-        return validate_output(fallback_text, fallback_state, messages)
+        out = validate_output(fallback_text, fallback_state, messages)
+        state = fallback_state
+    if out.get("products"):
+        state.emitted_products = list(out["products"])
+    return out

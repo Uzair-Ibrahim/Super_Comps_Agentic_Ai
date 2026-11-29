@@ -61,6 +61,50 @@ _GENERIC_ITEM_STOPWORDS = frozenset({
 })
 
 
+# Accessory / compatibility shopping intent referencing a previously purchased device (EN + Roman Urdu)
+_ACCESSORY_INTENT_RE = re.compile(
+    r"(?i)\b(chargers?|charging|cables?|(?<!in\s)cases?|covers?|sleeves?|bags?|backpacks?|adapters?|"
+    r"docks?|screen\s+protectors?|protectors?|straps?|bands?|stands?|cooling\s+pads?|coolers?|"
+    r"mounts?|holders?|stylus|fits?|fitting|compatible|compatibility|suitable)\b"
+)
+_PRIOR_PURCHASE_RE = re.compile(
+    r"(?i)(\bi\s+(?:ordered|bought|purchased|got)\b|\b(?:ordered|bought|purchased)\s+from\b|"
+    r"\bmy\s+(?:last\s+|previous\s+|recent\s+)?(?:order|purchase)\b|\bjo\s+maine\b|"
+    r"\bmaine\s+[^.!?]{0,40}?\b(?:mangwa\w*|order\s+ki\w*|khareed\w*|liya|li\s+thi)\b|"
+    r"\bmere\s+order\b|\bfrom\s+your\s+store\b|\baapke\s+store\s+se\b)"
+)
+_AFTERSALES_RE = re.compile(
+    r"(?i)\b(return\w*|refund\w*|cancel\w*|broken|damaged|defective|faulty|kharab|wapis|wapas|"
+    r"toot\w*|not\s+working|stopped\s+working|track\w*|where\s+is|kahan|delay\w*|late|status|"
+    r"address|email|delete|account|never\s+(?:got|received))\b"
+)
+_ACCESSORY_ITEM_RE = re.compile(
+    r"(?i)\b(charger|cable|case|cover|sleeve|bag|backpack|adapter|dock|protector|strap|band|stand|"
+    r"cooling\s+pad|cooler|mount|holder|mouse|keyboard|stylus)\b"
+)
+_DEVICE_NOUNS = {
+    "laptop": "laptop", "notebook": "laptop", "phone": "phone", "mobile": "phone",
+    "smartphone": "phone", "tablet": "tablet", "watch": "watch", "smartwatch": "watch",
+    "headphone": "headphone", "earbud": "earbud", "speaker": "speaker", "camera": "camera",
+    "console": "console",
+}
+_NAME_MATCH_STOPWORDS = frozenset({
+    "the", "and", "for", "from", "with", "your", "store", "order", "ordered", "need", "want",
+    "which", "one", "fits", "fit", "new", "replacement", "mera", "meri", "mere", "wala", "wali",
+})
+
+
+def is_compat_accessory_query(messages: list[dict[str, Any]] | None) -> bool:
+    """Customer wants an accessory that must fit a device they previously bought from the store."""
+    text = _customer_text(messages)
+    return bool(
+        text
+        and _ACCESSORY_INTENT_RE.search(text)
+        and _PRIOR_PURCHASE_RE.search(text)
+        and not _AFTERSALES_RE.search(text)
+    )
+
+
 def _customer_text(messages: list[dict[str, Any]] | None) -> str:
     if not messages:
         return ""
@@ -253,6 +297,156 @@ def _ensure_product_details(
     return record, None
 
 
+def _bought_device_block(state: CaseState) -> dict[str, Any] | None:
+    spec = state.bought_device_specs
+    if not spec:
+        return None
+    return {
+        "product_id": spec.get("product_id"),
+        "name": spec.get("name"),
+        "category": spec.get("category"),
+        "specs": spec.get("specs", {}),
+        "note": (
+            "Customer's previously bought device. Recommend only accessories matching its exact "
+            "port/connector, screen size and wattage; never recommend this device itself."
+        ),
+    }
+
+
+def _exclude_bought_from_search(pid: str, state: CaseState) -> None:
+    """Mark a product as the customer's own device and drop it from recommendable search ids."""
+    state.bought_product_ids.add(pid)
+    state.searched_product_ids = [p for p in state.searched_product_ids if p != pid]
+    state.last_search_ids = [p for p in state.last_search_ids if p != pid]
+
+
+def _register_bought_product(pid: str, product: dict[str, Any], state: CaseState) -> None:
+    _exclude_bought_from_search(pid, state)
+    if state.bought_device_specs is None:
+        state.bought_device_specs = {
+            "product_id": pid,
+            "name": product.get("name"),
+            "category": product.get("category"),
+            "specs": dict(product.get("specs") or {}),
+        }
+
+
+def _ensure_bought_device_specs(
+    state: CaseState, tools: Any, messages: list[dict[str, Any]] | None
+) -> dict[str, Any] | None:
+    """Auto-inspect the customer's bought device (get_order -> get_product) on accessory
+    compatibility queries so port / screen size / wattage are verified rather than guessed.
+
+    Runs at most once per case, capped to 2 candidate devices, and never touches
+    searched_product_ids so the bought device can never be recommended as the accessory.
+    """
+    if state.bought_device_specs is not None or state.bought_device_lookup_done:
+        return state.bought_device_specs
+    if not is_compat_accessory_query(messages) or state.tool_calls_remaining() < 2:
+        return None
+    state.bought_device_lookup_done = True
+
+    cust = _customer_text(messages).lower()
+    cust_tokens = set(re.findall(r"[a-z][a-z0-9]{2,}", cust)) - _NAME_MATCH_STOPWORDS
+    wanted_nouns = {
+        canon for word, canon in _DEVICE_NOUNS.items() if re.search(rf"\b{word}s?\b", cust)
+    }
+
+    # (order_id, item_name, product_id|None, order_status, recency_index, is_verified)
+    candidates: list[tuple[str, str, str | None, str, int, bool]] = []
+    seen_orders: set[str] = set()
+    for idx, (oid, order) in enumerate(state.verified_orders.items()):
+        seen_orders.add(oid)
+        for it in order.get("items", []):
+            candidates.append((
+                oid, str(it.get("name", "")), str(it.get("product_id", "")) or None,
+                str(order.get("status", "")).lower(), idx, True,
+            ))
+
+    if not candidates and state.listed_orders is None and state.tool_calls_remaining() >= 3:
+        outcome = _raw_tool_call(
+            "list_orders", {"customer_id": state.verified_customer_id}, state, tools
+        )
+        if outcome.get("ok"):
+            state.listed_orders = outcome["result"].get("orders", [])
+            state.listed_orders_dirty = False
+
+    for idx, summary in enumerate(state.listed_orders or []):
+        oid = str(summary.get("order_id", ""))
+        if not oid or oid in seen_orders:
+            continue
+        for it in summary.get("items", []):
+            name = it if isinstance(it, str) else str((it or {}).get("name", ""))
+            pid = None if isinstance(it, str) else (str((it or {}).get("product_id", "")) or None)
+            candidates.append((oid, name, pid, str(summary.get("status", "")).lower(), 100 + idx, False))
+
+    if not candidates:
+        return None
+
+    def _score(c: tuple[str, str, str | None, str, int, bool]) -> tuple[int, int]:
+        _, name, _, status, idx, verified = c
+        low = name.lower()
+        name_tokens = set(re.findall(r"[a-z][a-z0-9]{2,}", low)) - _GENERIC_ITEM_STOPWORDS
+        s = 3 * len(name_tokens & cust_tokens)
+        if any(noun in low for noun in wanted_nouns):
+            s += 2
+        if _ACCESSORY_ITEM_RE.search(low):
+            s -= 4
+        if verified:
+            s += 1
+        if status == "cancelled":
+            s -= 2
+        return (-s, idx)
+
+    ranked = sorted(candidates, key=_score)
+    for attempt, (oid, name, pid, _, _, _) in enumerate(ranked[:2]):
+        if attempt > 0 and state.tool_calls_remaining() < (3 if pid is None else 2):
+            break
+        if pid is None:
+            if state.tool_calls_remaining() < 2:
+                break
+            order, _ = _fetch_verified_order(oid, state, tools, messages)
+            if order is None:
+                continue
+            items = order.get("items", [])
+            match = next(
+                (it for it in items if str(it.get("name", "")).strip().lower() == name.strip().lower()),
+                items[0] if items else None,
+            )
+            if match is None:
+                continue
+            pid = str(match.get("product_id", "")) or None
+            if pid is None:
+                continue
+        if state.tool_calls_remaining() < 1:
+            break
+        product, _ = _ensure_product_details(pid, state, tools)
+        if product is None:
+            continue
+        hay = " ".join(
+            str(product.get(k) or "") for k in ("name", "category", "description")
+        ).lower()
+        _exclude_bought_from_search(pid, state)
+        if not wanted_nouns or any(noun in hay for noun in wanted_nouns):
+            _register_bought_product(pid, product, state)
+            break
+    return state.bought_device_specs
+
+
+def _maybe_mark_bought_product(
+    pid: str, product: dict[str, Any], state: CaseState, messages: list[dict[str, Any]] | None
+) -> None:
+    """If the model itself inspects an item from the customer's own order on a compatibility
+    query, treat it as the bought device (context only, never recommendable)."""
+    if not is_compat_accessory_query(messages):
+        return
+    for order in state.verified_orders.values():
+        for it in order.get("items", []):
+            if str(it.get("product_id", "")) == pid and not _ACCESSORY_ITEM_RE.search(str(it.get("name", ""))):
+                _register_bought_product(pid, product, state)
+                return
+
+
 # -- Token-Compressed LLM Views --------------------------------------------------------
 
 
@@ -411,34 +605,29 @@ def safe_tool_call(
                     f"{state.verified_customer_id}."
                 ),
             }
-        if state.listed_orders is not None and not state.listed_orders_dirty:
-            return {
-                "ok": True,
-                "result": {
-                    "orders": state.listed_orders,
-                    "note": "Summaries omit expected_delivery, delivered_on, item_ids & payment; call get_order(order_id) on the relevant order before stating dates or acting.",
-                },
-            }
-        outcome = _raw_tool_call("list_orders", {"customer_id": cid}, state, tools)
-        if outcome.get("ok"):
-            orders = outcome["result"].get("orders", [])
-            state.listed_orders = orders
+        if state.listed_orders is None or state.listed_orders_dirty:
+            outcome = _raw_tool_call("list_orders", {"customer_id": cid}, state, tools)
+            if not outcome.get("ok"):
+                return outcome
+            state.listed_orders = outcome["result"].get("orders", [])
             state.listed_orders_dirty = False
-            return {
-                "ok": True,
-                "result": {
-                    "orders": orders,
-                    "note": "Summaries omit expected_delivery, delivered_on, item_ids & payment; call get_order(order_id) on the relevant order before stating dates or acting.",
-                },
-            }
-        return outcome
+        lo_result: dict[str, Any] = {
+            "orders": state.listed_orders,
+            "note": "Summaries omit expected_delivery, delivered_on, item_ids & payment; call get_order(order_id) on the relevant order before stating dates or acting.",
+        }
+        if state.bought_device_specs is None and _ensure_bought_device_specs(state, tools, messages):
+            lo_result["_bought_device_specs"] = _bought_device_block(state)
+        return {"ok": True, "result": lo_result}
 
     if name == "get_order":
         oid = str(args.get("order_id", "")).strip().lstrip("#")
         order, err = _fetch_verified_order(oid, state, tools, messages)
         if err is not None or order is None:
             return err or {"ok": False, "error": "could not fetch order"}
-        return {"ok": True, "result": _trim_order_for_llm(order, state, messages)}
+        go_result = _trim_order_for_llm(order, state, messages)
+        if state.bought_device_specs is None and _ensure_bought_device_specs(state, tools, messages):
+            go_result["_bought_device_specs"] = _bought_device_block(state)
+        return {"ok": True, "result": go_result}
 
     if name == "get_policy":
         topic = str(args.get("topic", "")).strip().lower()
@@ -487,11 +676,14 @@ def safe_tool_call(
 
         state.search_performed = True
         results = outcome["result"].get("results", [])
+        state.last_search_ids = []
         for item in results:
             pid = str(item.get("product_id", "")).strip()
             if not pid:
                 continue
-            if pid not in state.searched_product_ids:
+            if pid not in state.bought_product_ids:
+                state.last_search_ids.append(pid)
+            if pid not in state.searched_product_ids and pid not in state.bought_product_ids:
                 state.searched_product_ids.append(pid)
             existing = state.verified_products.get(pid)
             if existing is None or not existing.get("full_fetched"):
@@ -508,6 +700,10 @@ def safe_tool_call(
                     "specs": {},
                     "full_fetched": False,
                 }
+        if _ensure_bought_device_specs(state, tools, messages):
+            sp_result = dict(outcome["result"])
+            sp_result["_bought_device_specs"] = _bought_device_block(state)
+            return {"ok": True, "result": sp_result}
         return outcome
 
     if name == "get_product":
@@ -515,6 +711,7 @@ def safe_tool_call(
         product, err = _ensure_product_details(pid, state, tools)
         if err is not None or product is None:
             return err or {"ok": False, "error": "could not fetch product"}
+        _maybe_mark_bought_product(pid, product, state, messages)
         return {"ok": True, "result": _trim_product_for_llm(product)}
 
     if name == "search_faq":

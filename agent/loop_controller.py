@@ -22,7 +22,17 @@ from agent.policy_engine import (
 )
 from agent.prompts import COMPACT_TOOL_SCHEMAS, build_initial_messages
 from agent.state import CaseState
-from agent.validators import MAX_PRODUCTS, parse_products_and_reply
+from agent.validators import (
+    MAX_PRODUCTS,
+    MAX_REPLY_CHARS,
+    _is_verified_in_stock,
+    _extract_products_from_reply_text,
+    constraint_violation,
+    filter_verified_products,
+    is_recommendable,
+    parse_product_constraints,
+    parse_products_and_reply,
+)
 
 _MONTHS = (
     "january", "february", "march", "april", "may", "june",
@@ -119,6 +129,141 @@ _PRIOR_PURCHASE_REF_RE = re.compile(
     r"purchased\s+from|my\s+(?:last\s+|previous\s+)?order|maine\s+(?:order|khareed|liya)|"
     r"mere\s+order|jo\s+maine)\b"
 )
+
+
+# Zero-match product refusal wording (Fix 1)
+_ZERO_MATCH_STRICT_RE = re.compile(
+    r"(?i)\b(couldn'?t\s+find|could\s+not\s+find|can'?t\s+find|cannot\s+find|unable\s+to\s+(?:find|locate)|"
+    r"didn'?t\s+find|did\s+not\s+find|wasn'?t\s+able\s+to\s+find|was\s+not\s+able\s+to\s+find|"
+    r"n[a]?hi\s+mil(?:a|i|e|\s+raha|\s+rahi|\s+sak\w*)|n[a]?hi\s+hai\s+(?:hamare|humare)\s+(?:paas|pas)|"
+    r"(?:no|zero)\s+results?)\b"
+)
+_ZERO_MATCH_SOFT_RE = re.compile(
+    r"(?i)\b(unfortunately|exceed\w*|(?:above|over|beyond|outside|out\s+of)\s+your\s+budget|"
+    r"all\s+\w+(?:\s+\w+)?\s+(?:are|is)\s+(?:priced\s+)?(?:above|over|more\s+than))\b"
+)
+_CANONICAL_REFUSAL_RE = re.compile(
+    r"(?i)(\bsorry\b|\bno\b|\bnone\b|\bnot\s+available\b|\bdon'?t\s+have\b|\bdo\s+not\s+have\b|"
+    r"\bout\s+of\s+stock\b)"
+)
+_ZERO_MATCH_PREFIX_EN = "Sorry, no matching in-stock product is currently available. "
+_ZERO_MATCH_PREFIX_UR = (
+    "Maaf kijiye (sorry), is waqt koi matching in-stock product available nahi hai (not available). "
+)
+
+
+def _zero_match_refusal(state: CaseState) -> str:
+    if "urdu" in state.language:
+        return (
+            "Maaf kijiye (sorry), is waqt hamare catalog mein aapki tamam requirements par poora utarne "
+            "wala koi in-stock product available nahi hai (not available)."
+        )
+    return (
+        "Sorry, no in-stock product in our catalog currently matches all of your requirements, "
+        "so I don't have a suitable option to recommend right now."
+    )
+
+
+def _needs_zero_match_polish(body: str) -> bool:
+    """A zero-product reply that says 'couldn't find ...' but lacks scorer refusal keywords."""
+    norm = body.translate(_UNICODE_PUNCT)
+    if _CANONICAL_REFUSAL_RE.search(norm):
+        return False
+    if _ZERO_MATCH_STRICT_RE.search(norm):
+        return True
+    # Soft cues ("Unfortunately ...", "exceeds your budget") only when not a clarifying question
+    return bool(_ZERO_MATCH_SOFT_RE.search(norm)) and "?" not in norm
+
+
+def _candidate_ids_from_reply(draft_reply: str, state: CaseState) -> list[str]:
+    body, header_ids, had_header = parse_products_and_reply(draft_reply)
+    if header_ids:
+        return header_ids
+    if had_header or not body:
+        return []
+    return _extract_products_from_reply_text(body, state)
+
+
+def _reference_categories(state: CaseState, reference_ids: list[str] | None = None) -> set[str]:
+    """Product type a deterministic substitute must match: the category of the model's own
+    (rejected) pick, else of the top result of the latest search. Prevents swapping a rejected
+    laptop for a laptop cooling pad just because both matched the search keywords."""
+    cats = {
+        str(state.verified_products[p].get("category") or "")
+        for p in (reference_ids or [])
+        if p in state.verified_products and p not in state.bought_product_ids
+    }
+    cats.discard("")
+    if cats:
+        return cats
+    for pid in state.last_search_ids or state.searched_product_ids:
+        prod = state.verified_products.get(pid)
+        if pid not in state.bought_product_ids and prod and prod.get("category"):
+            return {str(prod["category"])}
+    return set()
+
+
+def _stale_invalid_products(state: CaseState, case_messages: list[dict[str, Any]]) -> list[str]:
+    """Products emitted on an EARLIER turn that no longer satisfy the customer's (refined)
+    constraints. The scorer keeps the last non-empty products list, so a follow-up turn that
+    emits nothing would silently leave these stale, now-invalid picks as the final answer."""
+    if state.turn <= 1 or not state.emitted_products:
+        return []
+    constraints = parse_product_constraints(case_messages)
+    if all(is_recommendable(p, state, constraints) for p in state.emitted_products):
+        return []
+    return list(state.emitted_products)
+
+
+def _prefetch_candidate_details(
+    draft_reply: str,
+    state: CaseState,
+    tools: Any,
+    case_messages: list[dict[str, Any]],
+) -> None:
+    """Fix 2: before the final audit, fetch get_product for unverified recommendation candidates
+    whenever an explicit constraint (brand / warranty / final_sale) or a bought-device
+    compatibility check needs fields that search summaries do not contain."""
+    if not state.search_performed:
+        return
+    constraints = parse_product_constraints(case_messages)
+    stale = _stale_invalid_products(state, case_messages)
+    if not constraints.needs_details() and not state.bought_device_specs and not stale:
+        return
+
+    def _can_fetch() -> bool:
+        return state.tool_calls_remaining() >= 1 and state.turn_time_remaining() >= 4.0
+
+    header_ids = [p for p in _candidate_ids_from_reply(draft_reply, state) if _is_verified_in_stock(p, state)]
+    if header_ids:
+        for pid in header_ids[:MAX_PRODUCTS]:
+            if not _can_fetch():
+                return
+            if not state.verified_products[pid].get("full_fetched"):
+                safe_tool_call("get_product", {"product_id": pid}, state, tools, case_messages)
+        if any(is_recommendable(p, state, constraints) for p in header_ids):
+            return
+    elif draft_reply.strip() and not stale:
+        # Text reply with no candidates (refusal / clarifying question): nothing to verify
+        return
+
+    # Header candidates all failed, empty draft, or stale invalid picks from an earlier turn:
+    # verify same-type alternatives one at a time (relevance order) until one survives (cap 3).
+    ref_cats = _reference_categories(state, header_ids or stale)
+    fetched = 0
+    for pid in list(state.searched_product_ids):
+        if fetched >= 3 or not _can_fetch():
+            return
+        prod = state.verified_products.get(pid)
+        if pid in header_ids or prod is None or not is_recommendable(pid, state, constraints):
+            continue
+        if ref_cats and str(prod.get("category") or "") not in ref_cats:
+            continue
+        if not prod.get("full_fetched"):
+            safe_tool_call("get_product", {"product_id": pid}, state, tools, case_messages)
+            fetched += 1
+        if is_recommendable(pid, state, constraints):
+            return
 
 
 def _detect_phantom_action(
@@ -356,6 +501,27 @@ def audit_and_enrich_reply(
         return build_fallback_reply(state, case_messages)
 
     is_urdu = "urdu" in state.language
+
+    # Product advice precision guard (Fix 2) + zero-match canonical refusal wording (Fix 1)
+    if state.search_performed:
+        proposed = header_ids or ([] if had_header else _extract_products_from_reply_text(clean_body, state))
+        proposed_in_stock = [p for p in proposed if _is_verified_in_stock(p, state)]
+        survivors = filter_verified_products(
+            header_ids, clean_body, state, had_header=had_header, messages=case_messages
+        )
+        if proposed_in_stock and not survivors:
+            # Every recommended product violates an explicit customer constraint (or is the customer's
+            # own bought device): rebuild deterministically from verified candidates / zero-match refusal.
+            return build_fallback_reply(state, case_messages, reference_ids=proposed_in_stock)
+        stale = [] if survivors else _stale_invalid_products(state, case_messages)
+        if stale:
+            # Earlier-turn picks now violate refined constraints and this turn names no product:
+            # emit a verified substitute (or a canonical zero-match refusal) deterministically.
+            return build_fallback_reply(state, case_messages, reference_ids=stale)
+        if not survivors and _needs_zero_match_polish(clean_body):
+            prefix = _ZERO_MATCH_PREFIX_UR if is_urdu else _ZERO_MATCH_PREFIX_EN
+            clean_body = (prefix + clean_body)[:MAX_REPLY_CHARS]
+
     norm_body = _norm_text(clean_body)
     additions: list[str] = []
 
@@ -513,6 +679,7 @@ def audit_and_enrich_reply(
 def build_fallback_reply(
     state: CaseState,
     case_messages: list[dict[str, Any]] | None = None,
+    reference_ids: list[str] | None = None,
 ) -> str:
     """Deterministic fallback reply synthesized directly from CaseState ledger."""
     is_urdu = "urdu" in state.language
@@ -608,21 +775,29 @@ def build_fallback_reply(
             if state.searched_product_ids
             else list(state.verified_products.keys())
         )
+        constraints = parse_product_constraints(case_messages or [])
+        # Precision: when a constraint/compatibility check needs get_product-only fields, never
+        # fall back to an unverified search summary.
+        strict = constraints.needs_details() or bool(state.bought_device_specs)
+        ref_cats = _reference_categories(state, reference_ids)
         in_stock = [
             state.verified_products[pid]
             for pid in ordered_ids
             if pid in state.verified_products
-            and state.verified_products[pid].get("in_stock")
-            and (
-                state.verified_products[pid].get("stock") is None
-                or int(state.verified_products[pid]["stock"]) > 0
-            )
+            and pid not in state.bought_product_ids
+            and (not ref_cats or str(state.verified_products[pid].get("category") or "") in ref_cats)
+            and _is_verified_in_stock(pid, state)
+            and constraint_violation(
+                state.verified_products[pid], constraints, state.bought_device_specs
+            ) is None
         ]
         # Prefer full_fetched candidates (those explicitly inspected via get_product) in relevance order
         inspected = [p for p in in_stock if p.get("full_fetched")]
-        pool = inspected if inspected else in_stock
+        pool = inspected if (inspected or strict) else in_stock
         # Precision > recall in fallback: pick the single #1 highest-relevance match
         top = pool[:1]
+        if not top and (not state.verified_orders or state.bought_product_ids):
+            return _zero_match_refusal(state)
         if top:
             ids_str = ", ".join(p["product_id"] for p in top)
             desc = "; ".join(
@@ -685,6 +860,7 @@ def run_agent_loop(
     consecutive_json_repairs = 0
     reply_repair_attempted = False
     phantom_repair_attempted = False
+    empty_recovery_attempted = False
     draft_reply = ""
 
     while True:
@@ -716,10 +892,9 @@ def run_agent_loop(
         try:
             answer = model.chat(messages, tools=offered_tools)
         except Exception:
-            # ModelLimitError, network/API failure -> recover & break so audit_and_enrich_reply runs!
-            _ensure_pending_fault_refund_on_abort(state, tools, case_messages)
-            _ensure_payment_outage_escalated(state, tools, case_messages)
-            draft_reply = build_fallback_reply(state, case_messages)
+            # ModelLimitError, network/API failure -> break; the shared exit path below runs the
+            # refund/escalation safety nets, candidate verification and deterministic fallback.
+            draft_reply = ""
             break
 
         state.record_model_call(model)
@@ -872,13 +1047,42 @@ def run_agent_loop(
                 if delta2 >= 145 and not _looks_complete_sentence(draft_reply):
                     draft_reply = _trim_dangling_fragment(draft_reply)
             except Exception:
-                draft_reply = _trim_dangling_fragment(draft_reply) or build_fallback_reply(state, case_messages)
+                draft_reply = _trim_dangling_fragment(draft_reply)
         elif hit_cutoff and draft_reply:
             draft_reply = _trim_dangling_fragment(draft_reply)
+
+        # Mid-loop empty-content recovery (Fix 2): after tools ran, an empty answer gets ONE
+        # ultra-short final-reply attempt before the deterministic fallback.
+        if (
+            not draft_reply
+            and not empty_recovery_attempted
+            and state.tool_calls_used > 0
+            and state.model_calls_remaining(model) >= 1
+            and state.turn_time_remaining() > 10.0
+        ):
+            empty_recovery_attempted = True
+            messages.append({
+                "role": "user",
+                "content": (
+                    "Reply concisely in 1-2 sentences matching ALL customer constraints. "
+                    "If recommending products, put Line 1: PRODUCTS: P-XXXX."
+                ),
+            })
+            out_before3 = _get_model_output_tokens(model)
+            try:
+                recovered = model.chat(messages, tools=None)
+                state.record_model_call(model)
+                draft_reply = str(getattr(recovered, "content", None) or "").strip()
+                if _get_model_output_tokens(model) - out_before3 >= 145:
+                    draft_reply = _trim_dangling_fragment(draft_reply)
+            except Exception:
+                draft_reply = ""
 
         break
 
     _ensure_payment_outage_escalated(state, tools, case_messages)
+    if state.search_performed:
+        _prefetch_candidate_details(draft_reply, state, tools, case_messages)
     if not draft_reply:
         _ensure_pending_fault_refund_on_abort(state, tools, case_messages)
         draft_reply = build_fallback_reply(state, case_messages)

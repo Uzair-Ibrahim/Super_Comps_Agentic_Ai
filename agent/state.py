@@ -63,6 +63,14 @@ class CaseState:
     verified_products: dict[str, dict[str, Any]] = field(default_factory=dict)
     search_performed: bool = False
     searched_product_ids: list[str] = field(default_factory=list)
+    last_search_ids: list[str] = field(default_factory=list)  # relevance order of the latest search
+    # Products returned on earlier turns of this case (the scorer keeps the LAST non-empty list)
+    emitted_products: list[str] = field(default_factory=list)
+
+    # Accessory-compatibility context: the device the customer already bought (never recommendable)
+    bought_device_specs: dict[str, Any] | None = None
+    bought_product_ids: set[str] = field(default_factory=set)
+    bought_device_lookup_done: bool = False
 
     # Zero-trust privacy tracking
     foreign_order_ids: set[str] = field(default_factory=set)

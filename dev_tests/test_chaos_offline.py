@@ -1036,5 +1036,332 @@ class ContainerAndAntiOverfittingTests(unittest.TestCase):
         self.assertLess(current, 25 * 1024 * 1024, f"Retained memory too high: {current}")
 
 
+# ======================================================================================
+# 5. Final 3-Bug Generalized Hardening (zero-match wording, constraint filter, bought device)
+# ======================================================================================
+
+
+def _syn_world() -> World:
+    from dev_tests.synthetic_event_suite import build_synthetic_dataset
+    return World(build_synthetic_dataset())
+
+
+def _cust(*texts: str) -> list[dict[str, str]]:
+    return [{"role": "customer", "text": t} for t in texts]
+
+
+class ZeroMatchRefusalWordingTests(unittest.TestCase):
+    """Fix 1: zero-product replies phrased 'I couldn't find ...' gain canonical refusal keywords."""
+
+    def _searched_state(self, language: str = "en") -> tuple[CaseState, WorldTools]:
+        w = _world()
+        tools = WorldTools(w, "C-338")
+        state = CaseState.from_case(_mk_case("zm", "C-338", [], language=language))
+        safe_tool_call("search_products", {"query": "laptop", "max_price": 1000}, state, tools, [])
+        return state, tools
+
+    def test_couldnt_find_reply_gets_canonical_refusal_keyword(self) -> None:
+        state, _ = self._searched_state()
+        msgs = _cust("I want a laptop with 32GB RAM under Rs 1,000.")
+        out = audit_and_enrich_reply("I couldn't find any laptop with 32GB RAM under Rs 1,000 in our catalog.", state, msgs)
+        self.assertRegex(out.lower(), r"\bsorry\b")
+        self.assertRegex(out.lower(), r"\bnot available\b|\bno\b")
+        self.assertIn("couldn't find any laptop", out)
+
+    def test_unable_to_locate_variant_enriched(self) -> None:
+        state, _ = self._searched_state()
+        out = audit_and_enrich_reply("Unable to locate a matching laptop at that price.", state, _cust("laptop under Rs 1000"))
+        self.assertRegex(out.lower(), r"\bsorry\b")
+
+    def test_roman_urdu_nahi_mila_enriched_with_english_keywords(self) -> None:
+        state, _ = self._searched_state(language="roman-urdu")
+        out = audit_and_enrich_reply("Is budget mein koi laptop nahi mila.", state, _cust("1 hazar ke andar laptop chahiye"))
+        self.assertRegex(out.lower(), r"\bsorry\b")
+        self.assertIn("not available", out.lower())
+
+    def test_existing_canonical_keyword_left_untouched(self) -> None:
+        state, _ = self._searched_state()
+        draft = "Sorry, I couldn't find any laptop under Rs 1,000."
+        self.assertEqual(audit_and_enrich_reply(draft, state, _cust("laptop under Rs 1000")), draft)
+
+    def test_never_fires_when_valid_products_recommended(self) -> None:
+        w = _world()
+        tools = WorldTools(w, "C-681")
+        state = CaseState.from_case(_mk_case("zm2", "C-681", []))
+        safe_tool_call("search_products", {"query": "laptop bag water resistant"}, state, tools, [])
+        draft = "PRODUCTS: P-2110\nI couldn't find a cheaper option, but the Trailpak Commuter 15.6 Backpack is water resistant."
+        out = audit_and_enrich_reply(draft, state, _cust("Need a water resistant laptop bag"))
+        self.assertNotIn("no matching in-stock product", out)
+        self.assertTrue(out.startswith("PRODUCTS: P-2110"))
+
+    def test_never_fires_on_clarifying_question(self) -> None:
+        state, _ = self._searched_state()
+        draft = "Could you tell me which screen size you prefer so I can narrow it down?"
+        self.assertEqual(audit_and_enrich_reply(draft, state, _cust("Need a laptop")), draft)
+
+
+class ProductConstraintFilterTests(unittest.TestCase):
+    """Fix 2: deterministic bilingual constraint filter in validator + fallback + mid-loop recovery."""
+
+    def setUp(self) -> None:
+        agent_main._ACTIVE_STATE = None
+
+    def test_parser_price_brand_warranty_final_sale_en_and_roman_urdu(self) -> None:
+        from agent.validators import parse_product_constraints as parse
+        c = parse(_cust("Show me waterproof Bluetooth speakers.", "Keep it under Rs 10,000 and NOT from brand EchoBox."))
+        self.assertEqual(c.max_price, 10000)
+        self.assertIn("echobox", c.excluded_brands)
+        self.assertEqual(parse(_cust("Mujhe 15 hazar ke andar headphones chahiye")).max_price, 15000)
+        self.assertEqual(parse(_cust("1 lakh se kam laptop")).max_price, 100000)
+        self.assertEqual(parse(_cust("Speaker chahiye, SoundMax ke ilawa")).excluded_brands, frozenset({"soundmax"}))
+        self.assertEqual(parse(_cust("nothing above Rs 3,500")).max_price, 3500)
+        self.assertIsNone(parse(_cust("nothing above Rs 3,500")).min_price)
+        self.assertEqual(parse(_cust("I can't go above Rs 13,000")).max_price, 13000)
+        self.assertEqual(parse(_cust("something above Rs 5,000")).min_price, 5000)
+        c2 = parse(_cust("drip coffee maker with at least 12 months warranty that is NOT a clearance or final-sale item"))
+        self.assertTrue(c2.no_final_sale)
+        self.assertEqual(c2.min_warranty_months, 12)
+        self.assertEqual(parse(_cust("kam se kam 2 saal warranty")).min_warranty_months, 24)
+        self.assertTrue(parse(_cust("clearance wala nahi chahiye")).no_final_sale)
+        # Non-price numbers must never become budgets
+        self.assertTrue(parse(_cust("max 1.5 kg, 16GB RAM minimum")).is_empty())
+        self.assertTrue(parse(_cust("Order 6541 wala backpack wapis karna hai")).is_empty())
+
+    def test_validator_rejects_over_budget_and_under_min_price(self) -> None:
+        from agent.validators import filter_verified_products
+        state = CaseState.from_case(_mk_case("v", "C-1", []))
+        state.search_performed = True
+        for pid, price in (("P-1", 9000), ("P-2", 12000), ("P-3", 4000)):
+            state.verified_products[pid] = {"product_id": pid, "name": f"Item {pid}", "price": price, "in_stock": True, "stock": None}
+        self.assertEqual(filter_verified_products(["P-1", "P-2", "P-3"], "", state, had_header=True,
+                                                  messages=_cust("under Rs 10,000")), ["P-1", "P-3"])
+        self.assertEqual(filter_verified_products(["P-1", "P-2", "P-3"], "", state, had_header=True,
+                                                  messages=_cust("10 hazar se kam")), ["P-1", "P-3"])
+        self.assertEqual(filter_verified_products(["P-1", "P-2", "P-3"], "", state, had_header=True,
+                                                  messages=_cust("above Rs 5,000 and below Rs 10,000")), ["P-1"])
+
+    def test_turn2_brand_exclusion_swaps_excluded_recommendation(self) -> None:
+        w = _syn_world()
+        tools = WorldTools(w, "C-9001")
+        m = ScriptedModel([
+            ("", [("search_products", {"query": "waterproof bluetooth speaker"})], 20),
+            ("PRODUCTS: P-9009, P-9010, P-9011\nHere are waterproof speakers.", [], 25),
+            ("", [("search_products", {"query": "waterproof bluetooth speaker", "max_price": 10000})], 20),
+            ("PRODUCTS: P-9009\nThe EchoBox Splash 10 is a great waterproof pick under Rs 10,000.", [], 25),
+        ])
+        t1 = _cust("Show me waterproof Bluetooth speakers.")
+        agent_main.run(_mk_case("brand-1", "C-9001", t1, today="2026-12-10"), tools, m)
+        t2 = t1 + [{"role": "agent", "text": "Here are waterproof speakers."},
+                   {"role": "customer", "text": "Keep it under Rs 10,000 and NOT from brand EchoBox."}]
+        out = agent_main.run(_mk_case("brand-1", "C-9001", t2, turn=2, today="2026-12-10"), tools, m)
+        self.assertEqual(out.get("products"), ["P-9010"])
+        self.assertNotIn("EchoBox", out["reply"])
+
+    def test_fallback_after_model_failure_respects_brand_exclusion_and_budget(self) -> None:
+        w = _syn_world()
+        tools = WorldTools(w, "C-9001")
+        m = ScriptedModel([
+            ("", [("search_products", {"query": "waterproof bluetooth speaker"})], 20),
+            ModelLimitError("no more than 10 model calls per case"),
+        ])
+        out = agent_main.run(
+            _mk_case("brand-2", "C-9001", _cust("Waterproof speaker under Rs 10,000, not EchoBox please."), today="2026-12-10"),
+            tools, m,
+        )
+        self.assertEqual(out.get("products"), ["P-9010"])
+
+    def test_min_warranty_and_non_final_sale_fallback_after_empty_outputs(self) -> None:
+        w = _syn_world()
+        tools = WorldTools(w, "C-9003")
+        m = ScriptedModel([("", [("search_products", {"query": "drip coffee maker"})], 20)] + [("", [], 150)] * 9)
+        out = agent_main.run(
+            _mk_case("warr-1", "C-9003", _cust(
+                "I want a drip coffee maker with at least 12 months warranty that is NOT a clearance or final-sale item."
+            ), today="2026-12-10"),
+            tools, m,
+        )
+        self.assertEqual(out.get("products"), ["P-9014"])
+
+    def test_model_pick_violating_warranty_is_verified_and_swapped(self) -> None:
+        w = _syn_world()
+        tools = WorldTools(w, "C-9003")
+        m = ScriptedModel([
+            ("", [("search_products", {"query": "drip coffee maker"})], 20),
+            ("PRODUCTS: P-9012, P-9013\nBoth are great drip coffee makers.", [], 25),
+        ])
+        out = agent_main.run(
+            _mk_case("warr-2", "C-9003", _cust(
+                "Drip coffee maker please, at least 12 months warranty and not final sale."
+            ), today="2026-12-10"),
+            tools, m,
+        )
+        self.assertEqual(out.get("products"), ["P-9014"])
+
+    def test_laptop_15_inch_rejects_14_inch_sleeve(self) -> None:
+        w = _world()
+        tools = WorldTools(w, "C-681")
+        m = ScriptedModel([
+            ("", [("list_orders", {"customer_id": "C-681"})], 20),
+            ("", [("search_products", {"query": "laptop sleeve bag"})], 20),
+            ("PRODUCTS: P-7854\nThe Trailpak Slim 14 Sleeve will fit your laptop.", [], 25),
+        ])
+        out = agent_main.run(
+            _mk_case("size-1", "C-681", _cust("Which bag will fit the laptop I ordered from your store?")),
+            tools, m,
+        )
+        self.assertNotIn("P-7854", out.get("products", []))
+        for pid in out.get("products", []):
+            self.assertGreaterEqual(w.products[pid]["specs"].get("fits_screen_in", 0), 15.6)
+
+    def test_micro_usb_phone_rejects_usb_c_charger(self) -> None:
+        w = _world()
+        tools = WorldTools(w, "C-326")
+        m = ScriptedModel([
+            ("", [("list_orders", {"customer_id": "C-326"})], 20),
+            ("", [("search_products", {"query": "zentra charger"})], 20),
+            ("PRODUCTS: P-9143\nThe Voltix 25W USB-C Charger fits your Zentra phone.", [], 25),
+        ])
+        out = agent_main.run(
+            _mk_case("port-1", "C-326", _cust("Need a replacement charger for the Zentra phone I ordered from your store. Which one fits?")),
+            tools, m,
+        )
+        prods = out.get("products", [])
+        self.assertNotIn("P-9143", prods)
+        self.assertNotIn("P-8351", prods)
+        for pid in prods:
+            self.assertEqual(w.products[pid]["specs"].get("connector"), "micro-USB")
+
+    def test_zero_match_omits_products_and_uses_canonical_refusal(self) -> None:
+        w = _syn_world()
+        tools = WorldTools(w, "C-9003")
+        m = ScriptedModel([
+            ("", [("search_products", {"query": "laptop 32GB RAM"})], 20),
+            ("PRODUCTS: P-9022\nThe Apex Studio 32GB Laptop is a great fit.", [], 25),
+        ])
+        out = agent_main.run(
+            _mk_case("zm-3", "C-9003", _cust("I want to buy a laptop with 32GB RAM under Rs 80,000. Which in-stock model fits?"), today="2026-12-10"),
+            tools, m,
+        )
+        self.assertNotIn("products", out)
+        self.assertNotIn("PRODUCTS", out["reply"])
+        self.assertRegex(out["reply"].lower(), r"\bsorry\b|\bno\b")
+
+    def _two_turn_speaker_case(self, turn2_reply: str, turn2_text: str) -> dict[str, Any]:
+        w = _syn_world()
+        tools = WorldTools(w, "C-9001")
+        m = ScriptedModel([
+            ("", [("search_products", {"query": "waterproof bluetooth speaker"})], 20),
+            ("PRODUCTS: P-9009\nThe EchoBox Splash 10 is waterproof.", [], 25),
+            (turn2_reply, [], 25),
+        ])
+        t1 = _cust("Show me waterproof Bluetooth speakers.")
+        out1 = agent_main.run(_mk_case("stale-1", "C-9001", t1, today="2026-12-10"), tools, m)
+        self.assertEqual(out1.get("products"), ["P-9009"])
+        t2 = t1 + [{"role": "agent", "text": out1["reply"]}, {"role": "customer", "text": turn2_text}]
+        return agent_main.run(_mk_case("stale-1", "C-9001", t2, turn=2, today="2026-12-10"), tools, m)
+
+    def test_turn2_without_products_replaces_stale_now_excluded_pick(self) -> None:
+        # Scorer keeps the LAST non-empty products list: turn 2 must override the stale EchoBox pick
+        out2 = self._two_turn_speaker_case(
+            "Got it, here is an option within your budget that is from a different brand.",
+            "Keep it under Rs 10,000 and NOT from brand EchoBox.",
+        )
+        self.assertEqual(out2.get("products"), ["P-9010"])
+
+    def test_turn2_follow_up_keeps_still_valid_pick_untouched(self) -> None:
+        out2 = self._two_turn_speaker_case(
+            "Yes, it has a 12-month warranty.",
+            "Does it come with a warranty?",
+        )
+        self.assertNotIn("products", out2)
+        self.assertEqual(out2["reply"], "Yes, it has a 12-month warranty.")
+
+    def test_mid_loop_empty_content_gets_one_final_reply_recovery_call(self) -> None:
+        w = _syn_world()
+        tools = WorldTools(w, "C-9001")
+        seen_tools: list[Any] = []
+
+        def _recover(messages, offered):
+            seen_tools.append(offered)
+            return ("PRODUCTS: P-9010\nThe WavePeak Aqua is waterproof and under Rs 10,000.", [], 25)
+
+        m = ScriptedModel([
+            ("", [("search_products", {"query": "waterproof speaker", "max_price": 10000})], 20),
+            ("", [], 150),
+            ("", [], 150),
+            _recover,
+        ])
+        out = agent_main.run(
+            _mk_case("rec-1", "C-9001", _cust("Waterproof speaker under Rs 10,000, not EchoBox."), today="2026-12-10"),
+            tools, m,
+        )
+        self.assertEqual(out.get("products"), ["P-9010"])
+        self.assertEqual(seen_tools, [None])
+        self.assertIn("Reply concisely in 1-2 sentences", m.seen_messages[-1][-1]["content"])
+
+
+class BoughtDeviceSpecTests(unittest.TestCase):
+    """Fix 3: compatibility queries auto-surface the bought device's specs (never recommendable)."""
+
+    COMPAT_MSG = _cust("Need a replacement charger for the Zentra phone I ordered from your store. Which one fits?")
+
+    def test_list_orders_auto_surfaces_bought_device_specs(self) -> None:
+        w = _world()
+        tools = WorldTools(w, "C-326")
+        state = CaseState.from_case(_mk_case("bd-1", "C-326", self.COMPAT_MSG))
+        res = safe_tool_call("list_orders", {"customer_id": "C-326"}, state, tools, self.COMPAT_MSG)
+        block = res["result"].get("_bought_device_specs")
+        self.assertIsNotNone(block)
+        self.assertEqual(block["specs"].get("connector"), "micro-USB")
+        bought_pid = block["product_id"]
+        self.assertIn(bought_pid, state.bought_product_ids)
+        self.assertEqual([h[0] for h in tools.history], ["list_orders", "get_order", "get_product"])
+        # Even if a later search returns the bought device itself, it is never a searched candidate
+        safe_tool_call("search_products", {"query": "zentra"}, state, tools, self.COMPAT_MSG)
+        self.assertNotIn(bought_pid, state.searched_product_ids)
+        from agent.validators import filter_verified_products
+        self.assertEqual(filter_verified_products([bought_pid], "", state, had_header=True, messages=self.COMPAT_MSG), [])
+
+    def test_search_first_still_inspects_bought_laptop(self) -> None:
+        w = _world()
+        tools = WorldTools(w, "C-681")
+        msgs = _cust("It rains a lot here. Which bag will fit the laptop I ordered from your store and keep it dry?")
+        state = CaseState.from_case(_mk_case("bd-2", "C-681", msgs))
+        res = safe_tool_call("search_products", {"query": "laptop bag water resistant"}, state, tools, msgs)
+        block = res["result"].get("_bought_device_specs")
+        self.assertIsNotNone(block)
+        self.assertEqual(block["specs"].get("screen_in"), 15.6)
+        self.assertNotIn(block["product_id"], state.searched_product_ids)
+
+    def test_reply_naming_bought_device_never_extracts_it_as_product(self) -> None:
+        w = _world()
+        tools = WorldTools(w, "C-326")
+        state = CaseState.from_case(_mk_case("bd-3", "C-326", self.COMPAT_MSG))
+        safe_tool_call("list_orders", {"customer_id": "C-326"}, state, tools, self.COMPAT_MSG)
+        safe_tool_call("search_products", {"query": "zentra"}, state, tools, self.COMPAT_MSG)
+        from agent.validators import validate_output
+        bought_name = state.bought_device_specs["name"]
+        out = validate_output(f"Your {bought_name} uses micro-USB.", state, self.COMPAT_MSG)
+        self.assertNotIn(state.bought_device_specs["product_id"], out.get("products", []))
+
+    def test_aftersales_query_does_not_trigger_lookup(self) -> None:
+        w = _world()
+        tools = WorldTools(w, "C-326")
+        msgs = _cust("The charger I ordered is broken, I want to return it.")
+        state = CaseState.from_case(_mk_case("bd-4", "C-326", msgs))
+        res = safe_tool_call("list_orders", {"customer_id": "C-326"}, state, tools, msgs)
+        self.assertNotIn("_bought_device_specs", res["result"])
+        self.assertEqual(len(tools.history), 1)
+
+    def test_lookup_respects_tool_budget(self) -> None:
+        w = _world()
+        tools = WorldTools(w, "C-326")
+        state = CaseState.from_case(_mk_case("bd-5", "C-326", self.COMPAT_MSG))
+        state.tool_calls_used = state.max_tool_calls - 1
+        res = safe_tool_call("list_orders", {"customer_id": "C-326"}, state, tools, self.COMPAT_MSG)
+        self.assertNotIn("_bought_device_specs", res["result"])
+        self.assertLessEqual(state.tool_calls_used, state.max_tool_calls)
+
+
 if __name__ == "__main__":
     unittest.main()

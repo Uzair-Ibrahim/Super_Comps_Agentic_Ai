@@ -63,6 +63,10 @@ def _save_ckpt(path: Path, records: list[dict[str, Any]]) -> None:
 
 
 def main() -> None:
+    # Windows consoles default to cp1252; never crash a trace on unicode punctuation
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )

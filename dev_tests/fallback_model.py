@@ -8,7 +8,8 @@ Wraps the real agent.model.Model so all competition constraints remain identical
   - exact model.case.calls and model.case.output_tokens accounting
 
 Default verified priority chain:
-  1. groq        -> Groq qwen/qwen3.8-27b      (reasoning_effort=none, 8k TPM bucket #1)
+  0. openrouter  -> OPENROUTER_MODEL (DeepSeek-calibration bucket, reasoning off; only if key+model set)
+  1. groq       -> Groq qwen/qwen3.8-27b      (reasoning_effort=none, 8k TPM bucket #1)
   2. groq_oss120 -> Groq openai/gpt-oss-120b   (reasoning_effort=low,  8k TPM bucket #2)
   3. groq_oss20  -> Groq openai/gpt-oss-20b    (reasoning_effort=low,  8k TPM bucket #3)
   4. gemini      -> Gemini gemini-3.1-flash-lite    (reasoning_effort=none + thought_signature)
@@ -227,7 +228,7 @@ def load_providers_from_env(
     wanted = (
         [p.strip().lower() for p in only]
         if only
-        else ["groq", "groq_oss120", "groq_oss20", "gemini", "gemini2"]
+        else ["openrouter", "groq", "groq_oss120", "groq_oss20", "gemini", "gemini2"]
     )
 
     groq_key = os.environ.get("GROQ_API_KEY") or os.environ.get("MODEL_KEY") or ""
@@ -243,12 +244,26 @@ def load_providers_from_env(
     gemini2_model = os.environ.get("GEMINI_SECONDARY_MODEL") or "gemini-flash-lite-latest"
     gemini2_effort = os.environ.get("GEMINI_SECONDARY_REASONING_EFFORT", "none").strip() or None
 
+    # OpenRouter DeepSeek-calibration bucket (reasoning disabled via OPENROUTER_EXTRA_BODY)
+    openrouter_key = os.environ.get("OPENROUTER_API_KEY") or ""
+    openrouter_url = os.environ.get("OPENROUTER_URL") or "https://openrouter.ai/api/v1"
+    openrouter_model = os.environ.get("OPENROUTER_MODEL") or ""
+    openrouter_extra = _parse_json_env("OPENROUTER_EXTRA_BODY") or {"reasoning": {"effort": "none"}}
+
     github_key = os.environ.get("GITHUB_TOKEN") or ""
     github_url = os.environ.get("GITHUB_MODELS_URL") or "https://models.github.ai/inference"
     github_model = os.environ.get("GITHUB_MODELS_MODEL") or "openai/gpt-4o-mini"
     github_extra = _parse_json_env("GITHUB_MODELS_EXTRA_BODY")
 
     catalog: dict[str, ProviderSpec] = {
+        "openrouter": ProviderSpec(
+            name="openrouter",
+            url=openrouter_url.strip(),
+            key=openrouter_key.strip() if openrouter_model.strip() else "",
+            model=openrouter_model.strip(),
+            extra_body=openrouter_extra,
+            timeout=40.0,
+        ),
         "groq": ProviderSpec(
             name="groq",
             url=groq_url.strip(),
