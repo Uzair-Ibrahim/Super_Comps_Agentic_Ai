@@ -51,6 +51,8 @@ def _should_failover(exc: Exception) -> tuple[bool, str]:
         return True, "403 permission/quota"
     if isinstance(exc, openai.AuthenticationError):
         return True, "401 auth error"
+    if isinstance(exc, openai.NotFoundError):
+        return True, "404 model/endpoint not found"
     if isinstance(exc, openai.InternalServerError):
         return True, f"{getattr(exc, 'status_code', 500)} server error"
     if isinstance(exc, openai.APITimeoutError):
@@ -59,13 +61,15 @@ def _should_failover(exc: Exception) -> tuple[bool, str]:
         return True, "connection error"
     if isinstance(exc, openai.APIStatusError):
         code = getattr(exc, "status_code", 0) or 0
-        if code in (401, 402, 403, 408, 429) or code >= 500:
+        if code in (401, 402, 403, 404, 408, 429) or code >= 500:
             return True, f"HTTP {code}"
         return False, f"HTTP {code}"
     if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
         return True, "timeout"
     if isinstance(exc, (httpx.HTTPError, ConnectionError)):
         return True, "network error"
+    if isinstance(exc, ValueError) and "invalid response" in str(exc).lower():
+        return True, "invalid non-JSON response"
     return False, type(exc).__name__
 
 
@@ -107,12 +111,12 @@ def load_providers_from_env(only: list[str] | None = None) -> list[ProviderSpec]
 
     groq_key = os.environ.get("GROQ_API_KEY") or os.environ.get("MODEL_KEY") or ""
     groq_url = os.environ.get("GROQ_URL") or os.environ.get("MODEL_URL") or "https://api.groq.com/openai/v1"
-    groq_model = os.environ.get("GROQ_MODEL") or os.environ.get("MODEL_NAME") or "llama-3.3-70b-versatile"
-    groq_extra = _parse_json_env("GROQ_EXTRA_BODY")
+    groq_model = os.environ.get("GROQ_MODEL") or os.environ.get("MODEL_NAME") or "qwen/qwen3.8-27b"
+    groq_extra = _parse_json_env("GROQ_EXTRA_BODY") or _parse_json_env("MODEL_EXTRA_BODY")
 
     gemini_key = os.environ.get("GEMINI_API_KEY") or ""
     gemini_url = os.environ.get("GEMINI_URL") or "https://generativelanguage.googleapis.com/v1beta/openai/"
-    gemini_model = os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash"
+    gemini_model = os.environ.get("GEMINI_MODEL") or "gemini-3.1-flash-lite"
     gemini_effort = os.environ.get("GEMINI_REASONING_EFFORT", "none").strip() or None
     gemini_extra = _parse_json_env("GEMINI_EXTRA_BODY")
 
@@ -249,14 +253,18 @@ class FallbackOpenAIClient:
             req["extra_body"] = dict(provider.extra_body)
 
         try:
-            return provider.client().chat.completions.create(**req)
+            response = provider.client().chat.completions.create(**req)
         except openai.BadRequestError:
             # If provider rejects optional reasoning_effort/extra_body, retry once without them
             if "reasoning_effort" in req or "extra_body" in req:
                 req.pop("reasoning_effort", None)
                 req.pop("extra_body", None)
-                return provider.client().chat.completions.create(**req)
-            raise
+                response = provider.client().chat.completions.create(**req)
+            else:
+                raise
+        if not hasattr(response, "choices") or not response.choices:
+            raise ValueError("invalid response from provider (missing choices)")
+        return response
 
     def _create_completion(self, **body: Any) -> Any:
         candidates = self._ordered_candidates()
