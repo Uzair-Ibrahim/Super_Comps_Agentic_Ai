@@ -1,4 +1,4 @@
-"""Local 3-provider automatic failover client for development runs ONLY.
+"""Local multi-provider automatic failover client for development runs ONLY.
 
 Strictly lives in dev_tests/ (outside agent/). Never imported by agent/.
 Wraps the real agent.model.Model so all competition constraints remain identical:
@@ -7,10 +7,12 @@ Wraps the real agent.model.Model so all competition constraints remain identical
   - max 10 model calls per case (ModelLimitError)
   - exact model.case.calls and model.case.output_tokens accounting
 
-Priority order:
-  1. Groq          (https://api.groq.com/openai/v1, llama-3.3-70b-versatile)
-  2. Google Gemini (https://generativelanguage.googleapis.com/v1beta/openai/, gemini-2.5-flash)
-  3. GitHub Models (https://models.github.ai/inference, openai/gpt-4o-mini)
+Default priority chain (using your 3 keys in .env):
+  1. groq    -> https://api.groq.com/openai/v1 (qwen/qwen3.8-27b, reasoning_effort=none)
+  2. gemini  -> https://generativelanguage.googleapis.com/v1beta/openai/ (gemini-3.1-flash-lite, none)
+  3. groq2   -> https://api.groq.com/openai/v1 (openai/gpt-oss-120b — separate TPM bucket)
+  4. gemini2 -> https://generativelanguage.googleapis.com/v1beta/openai/ (gemini-3.5-flash, minimal)
+  5. github  -> https://models.github.ai/inference (openai/gpt-4o-mini)
 """
 
 from __future__ import annotations
@@ -28,6 +30,8 @@ from openai import OpenAI
 from agent.model import Model
 
 DEFAULT_COOLDOWN_SECONDS = 60.0
+PERSISTENT_COOLDOWN_SECONDS = 600.0
+MAX_ALL_COOLDOWN_SLEEP_SECONDS = 25.0
 DEFAULT_REQUEST_TIMEOUT = 25.0
 
 _PLACEHOLDER_PREFIXES = ("PASTE_", "YOUR_", "REPLACE_")
@@ -43,34 +47,36 @@ def _is_real_key(value: str | None) -> bool:
     return not any(upper.startswith(p) for p in _PLACEHOLDER_PREFIXES)
 
 
-def _should_failover(exc: Exception) -> tuple[bool, str]:
-    """Return (should_failover, sanitized_reason). Never includes API keys."""
+def _classify_error(exc: Exception) -> tuple[bool, bool, str]:
+    """Return (should_failover, is_transient, sanitized_reason). Never includes API keys."""
     if isinstance(exc, openai.RateLimitError):
-        return True, "429 rate limit"
+        return True, True, "429 rate limit"
     if isinstance(exc, openai.PermissionDeniedError):
-        return True, "403 permission/quota"
+        return True, False, "403 permission/quota"
     if isinstance(exc, openai.AuthenticationError):
-        return True, "401 auth error"
+        return True, False, "401 auth error"
     if isinstance(exc, openai.NotFoundError):
-        return True, "404 model/endpoint not found"
+        return True, False, "404 model/endpoint not found"
     if isinstance(exc, openai.InternalServerError):
-        return True, f"{getattr(exc, 'status_code', 500)} server error"
+        return True, True, f"{getattr(exc, 'status_code', 500)} server error"
     if isinstance(exc, openai.APITimeoutError):
-        return True, "timeout"
+        return True, True, "timeout"
     if isinstance(exc, openai.APIConnectionError):
-        return True, "connection error"
+        return True, True, "connection error"
     if isinstance(exc, openai.APIStatusError):
         code = getattr(exc, "status_code", 0) or 0
-        if code in (401, 402, 403, 404, 408, 429) or code >= 500:
-            return True, f"HTTP {code}"
-        return False, f"HTTP {code}"
+        if code in (408, 429) or code >= 500:
+            return True, True, f"HTTP {code}"
+        if code in (401, 402, 403, 404):
+            return True, False, f"HTTP {code}"
+        return False, False, f"HTTP {code}"
     if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
-        return True, "timeout"
+        return True, True, "timeout"
     if isinstance(exc, (httpx.HTTPError, ConnectionError)):
-        return True, "network error"
+        return True, True, "network error"
     if isinstance(exc, ValueError) and "invalid response" in str(exc).lower():
-        return True, "invalid non-JSON response"
-    return False, type(exc).__name__
+        return True, False, "invalid non-JSON response"
+    return False, False, type(exc).__name__
 
 
 @dataclass
@@ -83,6 +89,7 @@ class ProviderSpec:
     extra_body: dict[str, Any] | None = None
     timeout: float = DEFAULT_REQUEST_TIMEOUT
     cooldown_until: float = 0.0
+    last_error_transient: bool = True
     calls: int = 0
     failures: int = 0
     _client: OpenAI | None = field(default=None, repr=False)
@@ -105,20 +112,34 @@ class ProviderSpec:
         return max(0.0, self.cooldown_until - now)
 
 
+def _parse_json_env(var_name: str) -> dict[str, Any] | None:
+    raw = (os.environ.get(var_name) or "").strip()
+    if not raw:
+        return None
+    return json.loads(raw)
+
+
 def load_providers_from_env(only: list[str] | None = None) -> list[ProviderSpec]:
-    """Build ordered provider specs from environment variables (Groq -> Gemini -> GitHub)."""
-    wanted = [p.strip().lower() for p in only] if only else ["groq", "gemini", "github"]
+    """Build ordered provider specs from environment variables."""
+    wanted = (
+        [p.strip().lower() for p in only]
+        if only
+        else ["groq", "gemini", "groq2", "gemini2", "github"]
+    )
 
     groq_key = os.environ.get("GROQ_API_KEY") or os.environ.get("MODEL_KEY") or ""
     groq_url = os.environ.get("GROQ_URL") or os.environ.get("MODEL_URL") or "https://api.groq.com/openai/v1"
     groq_model = os.environ.get("GROQ_MODEL") or os.environ.get("MODEL_NAME") or "qwen/qwen3.8-27b"
     groq_extra = _parse_json_env("GROQ_EXTRA_BODY") or _parse_json_env("MODEL_EXTRA_BODY")
+    groq2_model = os.environ.get("GROQ_SECONDARY_MODEL") or "openai/gpt-oss-120b"
 
     gemini_key = os.environ.get("GEMINI_API_KEY") or ""
     gemini_url = os.environ.get("GEMINI_URL") or "https://generativelanguage.googleapis.com/v1beta/openai/"
     gemini_model = os.environ.get("GEMINI_MODEL") or "gemini-3.1-flash-lite"
     gemini_effort = os.environ.get("GEMINI_REASONING_EFFORT", "none").strip() or None
     gemini_extra = _parse_json_env("GEMINI_EXTRA_BODY")
+    gemini2_model = os.environ.get("GEMINI_SECONDARY_MODEL") or "gemini-3.5-flash"
+    gemini2_effort = os.environ.get("GEMINI_SECONDARY_REASONING_EFFORT", "minimal").strip() or None
 
     github_key = os.environ.get("GITHUB_TOKEN") or ""
     github_url = os.environ.get("GITHUB_MODELS_URL") or "https://models.github.ai/inference"
@@ -133,6 +154,12 @@ def load_providers_from_env(only: list[str] | None = None) -> list[ProviderSpec]
             model=groq_model.strip(),
             extra_body=groq_extra,
         ),
+        "groq2": ProviderSpec(
+            name="groq2",
+            url=groq_url.strip(),
+            key=groq_key.strip(),
+            model=groq2_model.strip(),
+        ),
         "gemini": ProviderSpec(
             name="gemini",
             url=gemini_url.strip(),
@@ -140,6 +167,13 @@ def load_providers_from_env(only: list[str] | None = None) -> list[ProviderSpec]
             model=gemini_model.strip(),
             reasoning_effort=gemini_effort,
             extra_body=gemini_extra,
+        ),
+        "gemini2": ProviderSpec(
+            name="gemini2",
+            url=gemini_url.strip(),
+            key=gemini_key.strip(),
+            model=gemini2_model.strip(),
+            reasoning_effort=gemini2_effort,
         ),
         "github": ProviderSpec(
             name="github",
@@ -151,20 +185,18 @@ def load_providers_from_env(only: list[str] | None = None) -> list[ProviderSpec]
     }
 
     providers: list[ProviderSpec] = []
+    seen_pairs: set[tuple[str, str]] = set()
     for name in wanted:
         spec = catalog.get(name)
         if spec is None:
-            raise ValueError(f"unknown provider '{name}'; valid providers: groq, gemini, github")
-        if _is_real_key(spec.key):
+            raise ValueError(
+                f"unknown provider '{name}'; valid providers: {sorted(catalog)}"
+            )
+        pair = (spec.url, spec.model)
+        if _is_real_key(spec.key) and pair not in seen_pairs:
             providers.append(spec)
+            seen_pairs.add(pair)
     return providers
-
-
-def _parse_json_env(var_name: str) -> dict[str, Any] | None:
-    raw = (os.environ.get(var_name) or "").strip()
-    if not raw:
-        return None
-    return json.loads(raw)
 
 
 class _CompletionsProxy:
@@ -188,6 +220,7 @@ class FallbackOpenAIClient:
         providers: list[ProviderSpec],
         *,
         cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
+        max_wait_seconds: float = MAX_ALL_COOLDOWN_SLEEP_SECONDS,
         log: Callable[[str], None] | None = None,
     ):
         if not providers:
@@ -197,6 +230,7 @@ class FallbackOpenAIClient:
             )
         self.providers = providers
         self.cooldown_seconds = cooldown_seconds
+        self.max_wait_seconds = max_wait_seconds
         self._log = log or (lambda _msg: None)
         self.chat = _ChatProxy(self)
         self._case_id: str | None = None
@@ -210,7 +244,6 @@ class FallbackOpenAIClient:
         used = self.case_providers.get(case_id, [])
         if not used:
             return "-"
-        # Preserve transition order without duplicates (e.g. groq or groq->gemini)
         chain: list[str] = []
         for name in used:
             if not chain or chain[-1] != name:
@@ -231,16 +264,18 @@ class FallbackOpenAIClient:
         ready = [p for p in self.providers if not p.in_cooldown(now)]
         if ready:
             return ready
-        # All providers are cooling down: wait briefly (up to 10s) for the soonest one, then try in order
-        soonest = min(self.providers, key=lambda p: p.cooldown_until)
-        wait_s = min(soonest.remaining_cooldown(now), 10.0)
+        # Prefer waiting for a transiently rate-limited provider rather than a persistent error
+        transient = [p for p in self.providers if p.last_error_transient]
+        pool = transient or self.providers
+        soonest = min(pool, key=lambda p: p.cooldown_until)
+        wait_s = min(soonest.remaining_cooldown(now), self.max_wait_seconds)
         if wait_s > 0:
             self._log(
                 f"  [fallback] all providers cooling down; waiting {wait_s:.1f}s "
                 f"for '{soonest.name}'"
             )
             time.sleep(wait_s)
-        return sorted(self.providers, key=lambda p: p.cooldown_until)
+        return sorted(pool, key=lambda p: p.cooldown_until)
 
     def _call_provider(self, provider: ProviderSpec, body: dict[str, Any]) -> Any:
         req = dict(body)
@@ -255,7 +290,6 @@ class FallbackOpenAIClient:
         try:
             response = provider.client().chat.completions.create(**req)
         except openai.BadRequestError:
-            # If provider rejects optional reasoning_effort/extra_body, retry once without them
             if "reasoning_effort" in req or "extra_body" in req:
                 req.pop("reasoning_effort", None)
                 req.pop("extra_body", None)
@@ -267,36 +301,47 @@ class FallbackOpenAIClient:
         return response
 
     def _create_completion(self, **body: Any) -> Any:
-        candidates = self._ordered_candidates()
         last_exc: Exception | None = None
 
-        for idx, provider in enumerate(candidates):
-            try:
-                response = self._call_provider(provider, body)
-                provider.calls += 1
-                if self._case_id is not None:
-                    self.case_providers.setdefault(self._case_id, []).append(provider.name)
-                return response
-            except Exception as exc:
-                last_exc = exc
-                failover, reason = _should_failover(exc)
-                if not failover:
-                    raise
-                provider.failures += 1
-                provider.cooldown_until = time.monotonic() + self.cooldown_seconds
-                has_next = idx + 1 < len(candidates)
-                if has_next:
-                    self.failover_events += 1
-                    nxt = candidates[idx + 1]
-                    self._log(
-                        f"  [fallback] {provider.name} failed ({reason}); "
-                        f"cooling down {self.cooldown_seconds:.0f}s -> switching to {nxt.name}"
-                    )
-                else:
-                    self._log(
-                        f"  [fallback] {provider.name} failed ({reason}); "
-                        f"no remaining providers"
-                    )
+        # Up to 2 passes: pass 1 tries all ready buckets; if all failed transiently, wait & retry once
+        for attempt in range(2):
+            candidates = self._ordered_candidates()
+            saw_transient = False
+
+            for idx, provider in enumerate(candidates):
+                try:
+                    response = self._call_provider(provider, body)
+                    provider.calls += 1
+                    provider.last_error_transient = True
+                    if self._case_id is not None:
+                        self.case_providers.setdefault(self._case_id, []).append(provider.name)
+                    return response
+                except Exception as exc:
+                    last_exc = exc
+                    failover, is_transient, reason = _classify_error(exc)
+                    if not failover:
+                        raise
+                    provider.failures += 1
+                    provider.last_error_transient = is_transient
+                    saw_transient = saw_transient or is_transient
+                    cd = self.cooldown_seconds if is_transient else PERSISTENT_COOLDOWN_SECONDS
+                    provider.cooldown_until = time.monotonic() + cd
+                    has_next = idx + 1 < len(candidates)
+                    if has_next:
+                        self.failover_events += 1
+                        nxt = candidates[idx + 1]
+                        self._log(
+                            f"  [fallback] {provider.name} failed ({reason}); "
+                            f"cooling down {cd:.0f}s -> switching to {nxt.name}"
+                        )
+                    else:
+                        self._log(
+                            f"  [fallback] {provider.name} failed ({reason}); "
+                            "exhausted ready providers"
+                        )
+
+            if not saw_transient or attempt == 1:
+                break
 
         assert last_exc is not None
         raise last_exc
