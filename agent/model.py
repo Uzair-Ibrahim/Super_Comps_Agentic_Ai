@@ -99,7 +99,7 @@ class Model:
             if not (self.url and self.key and self.name):
                 raise RuntimeError("set MODEL_URL, MODEL_KEY and MODEL_NAME (see .env.example)")
             # more retries help on rate-limited free tiers (Groq allows 8,000 tokens a minute)
-            retries = int(os.environ.get("MODEL_MAX_RETRIES", "6"))
+            retries = int(os.environ.get("MODEL_MAX_RETRIES", "2"))
             self.client = OpenAI(base_url=self.url, api_key=self.key, max_retries=retries,
                                  timeout=40)
 
